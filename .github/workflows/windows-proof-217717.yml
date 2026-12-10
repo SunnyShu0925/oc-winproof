@@ -1,0 +1,106 @@
+name: Windows native junction proof (PR #217760 / issue #217717)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_ref:
+        description: "PR branch on SunnyShu0925/openclaw"
+        required: true
+        default: "fix/git-install-dangling-plugin-deps-217717"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-junction-proof:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout proof harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          repository: SunnyShu0925/openclaw
+          ref: ${{ inputs.pr_ref }}
+          path: openclaw
+          fetch-depth: 1
+
+      - name: Report head identity
+        working-directory: openclaw
+        shell: pwsh
+        run: |
+          git rev-parse HEAD
+          git log -1 --format='%H %s'
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable pnpm
+        working-directory: openclaw
+        shell: pwsh
+        run: |
+          corepack enable
+          corepack install
+
+      - name: Install dependencies
+        working-directory: openclaw
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Assert the runner really creates NTFS junctions
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP "junction-probe"
+          New-Item -ItemType Directory -Force -Path "$probe\target" | Out-Null
+          "probe" | Set-Content "$probe\target\f.txt"
+          New-Item -ItemType Junction -Path "$probe\link" -Target "$probe\target" | Out-Null
+          $item = Get-Item "$probe\link" -Force
+          "junction probe: attributes=$($item.Attributes) linkType=$($item.LinkType) target=$($item.Target)"
+          if ($item.LinkType -ne "Junction") { throw "runner did not create a real NTFS junction" }
+          Get-Content "$probe\link\f.txt"
+          Remove-Item -Recurse -Force $probe
+
+      - name: Materialize the pre-fix (dist-only) store for the red arm
+        working-directory: openclaw
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          node "$env:GITHUB_WORKSPACE\proofs\217717\make-prefix-store.mjs" `
+            "src\update\store.ts" "src\update\store.prefix-217717.ts"
+
+      - name: GREEN arm — fixed store.ts, two successive publishes on native NTFS
+        working-directory: openclaw
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\out\green-arm.txt"
+          node --import tsx "$env:GITHUB_WORKSPACE\proofs\217717\harness.mts" src/update/store.ts 2>&1 |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw "GREEN arm failed with exit $LASTEXITCODE" }
+
+      - name: RED arm — pre-fix dist-only store.ts must fail on the transitive junction
+        working-directory: openclaw
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\out\red-arm.txt"
+          node --import tsx "$env:GITHUB_WORKSPACE\proofs\217717\harness.mts" src/update/store.prefix-217717.ts 2>&1 |
+            Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          "RED arm exit=$code"
+          if ($code -eq 0) { throw "RED arm unexpectedly passed; the regression proves nothing" }
+          "RED arm failed as expected (exit $code)"
+
+      - name: Upload proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-junction-proof-217717
+          path: proofs/217717/out/
+          retention-days: 30
+          if-no-files-found: ignore
