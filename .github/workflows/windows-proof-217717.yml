@@ -95,6 +95,8 @@ jobs:
           "RED arm exit=$code"
           if ($code -eq 0) { throw "RED arm unexpectedly passed; the regression proves nothing" }
           "RED arm failed as expected (exit $code)"
+          # The expected failure is the assertion here; report success to the runner.
+          exit 0
 
       - name: Upload proof logs
         if: always()
