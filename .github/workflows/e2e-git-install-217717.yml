@@ -110,6 +110,12 @@ jobs:
           git -C $env:OPENCLAW_GIT_DIR fetch --depth 50 fork ${{ inputs.candidate_sha }}
           git -C $env:OPENCLAW_GIT_DIR log -1 --format='CANDIDATE %H %s' ${{ inputs.candidate_sha }}
 
+          # Fail fast instead of silently building the channel tip: a pin that does not
+          # resolve is the difference between a real contrast and two identical releases.
+          $resolved = (git -C $env:OPENCLAW_GIT_DIR rev-parse "${{ inputs.candidate_sha }}^{commit}").Trim()
+          "CANDIDATE_RESOLVED=$resolved"
+          if ($resolved -ne "${{ inputs.candidate_sha }}") { throw "candidate pin resolved to $resolved" }
+
       - name: Install baseline deps + build CLI
         shell: pwsh
         working-directory: ${{ github.workspace }}\checkout
@@ -241,7 +247,9 @@ jobs:
           $hop2Sha = "${{ inputs.hop2_sha }}"
           $fetched = git -C $env:OPENCLAW_GIT_DIR fetch --depth 1 origin $hop2Sha 2>&1
           if ($LASTEXITCODE -ne 0) { "fetch of $hop2Sha failed: $fetched" } else { "fetched $hop2Sha" }
-          "hop2 rev-parse: $(git -C $env:OPENCLAW_GIT_DIR rev-parse $hop2Sha)"
+          $hop2Resolved = (git -C $env:OPENCLAW_GIT_DIR rev-parse "$hop2Sha^{commit}").Trim()
+          "HOP2_RESOLVED=$hop2Resolved"
+          if ($hop2Resolved -ne $hop2Sha) { throw "hop2 pin resolved to $hop2Resolved" }
           # An installed updater is the SERVING release's own entry. Run it by path rather than
           # relying on the worktree's `.git/openclaw-launcher` marker, so hop 2 cannot silently
           # fall back to the baseline tree that started hop 1.
