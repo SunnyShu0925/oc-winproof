@@ -38,6 +38,10 @@ on:
         description: "fixed = PR store; pre-fix = control arm with rebaseStagingLinks removed"
         required: true
         default: "fixed"
+      mode:
+        description: "hop1 = stop after activation settles; full = also run hop 2 + assertions"
+        required: true
+        default: "hop1"
 
 permissions:
   contents: read
@@ -189,6 +193,7 @@ jobs:
 
       # ---------------------------------------------------------------- hop 2
       - name: "Hop 2: installed candidate -> next ref (2nd publish, fixed store)"
+        if: inputs.mode == 'full'
         shell: pwsh
         working-directory: ${{ github.workspace }}\checkout
         run: |
@@ -203,6 +208,7 @@ jobs:
 
       # -------------------------------------------------------------- assert
       - name: "Assert: junctions rebased + native binding loads from the serving release"
+        if: inputs.mode == 'full'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
