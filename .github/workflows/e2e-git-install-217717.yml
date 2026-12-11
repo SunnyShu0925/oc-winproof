@@ -126,6 +126,20 @@ jobs:
           elseif ($src -match 'await rebaseStagingLinks\(releaseRoot') { "candidate store: FIXED (rebase active)" }
           else { "candidate store: NO FIX PRESENT" }
 
+      - name: Seal a minimal config (gateway.mode=local)
+        shell: pwsh
+        run: |
+          # gateway run refuses a config without gateway.mode (pre-bootstrap.ts:73), and the
+          # launcher treats child exit 78 as "refused the configuration" -> rollback.
+          # A real install gets this from `openclaw onboard --mode local`; the proof writes
+          # the single key the guard reads so activation can settle without a model provider.
+          $cfg = Join-Path $env:OPENCLAW_STATE_DIR "openclaw.json"
+          New-Item -ItemType Directory -Force $env:OPENCLAW_STATE_DIR | Out-Null
+          if (Test-Path $cfg) { "existing config:"; Get-Content $cfg -Raw }
+          $doc = @{ gateway = @{ mode = "local"; port = 19999; bind = "loopback" } }
+          $doc | ConvertTo-Json -Depth 10 | Set-Content -Path $cfg -Encoding utf8
+          "sealed config:"; Get-Content $cfg -Raw
+
       # ---------------------------------------------------------------- hop 1
       - name: "Hop 1: update baseline -> candidate"
         shell: pwsh
@@ -169,7 +183,7 @@ jobs:
           # Running openclaw.mjs from the baseline tree forwards to the launcher via the
           # `.git/openclaw-launcher` marker, which is how the shipped path activates a trial.
           $gw = Start-Process -FilePath "node" `
-            -ArgumentList @("openclaw.mjs","gateway","run","--port","19999","--bind","loopback","--auth","token","--token","proof-token-217717") `
+            -ArgumentList @("openclaw.mjs","gateway","run","--port","19999","--bind","loopback","--auth","token","--token","proof-token-217717","--allow-unconfigured") `
             -RedirectStandardOutput "$env:GITHUB_WORKSPACE\gateway.log" `
             -RedirectStandardError "$env:GITHUB_WORKSPACE\gateway.err.log" `
             -PassThru -NoNewWindow
