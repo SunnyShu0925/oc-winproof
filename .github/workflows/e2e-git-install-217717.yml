@@ -97,14 +97,20 @@ jobs:
             https://github.com/openclaw/openclaw.git $env:OPENCLAW_GIT_DIR
           git -C $env:OPENCLAW_GIT_DIR log -1 --format='BASELINE %H %s'
 
-          # `--sha` is the only pin a non-switching Git install honours, but it refuses a
-          # detached HEAD: it reads status.git.upstream first (update/cli.ts:393-399).
-          # Put the baseline tree on a branch that tracks origin/main without changing bytes.
+          # `--sha` is the only pin a non-switching Git install honours, and the CLI reads
+          # status.git.upstream before accepting it (update/cli.ts:348-355). A detached HEAD
+          # falls back to the channel branch (update-check.ts:387-392 -> readGitUpdateFetchTarget),
+          # and resolveGitUpdateTrackingRef then asks git for `main@{upstream}` with -c overrides
+          # (update-git-metadata.ts:100-108). A clone of a tag has no refs/remotes/origin/main,
+          # so that probe returns null. Fetch the channel ref without moving the tree off the
+          # baseline, then assert the exact probe the updater will run.
           git -C $env:OPENCLAW_GIT_DIR fetch --depth 1 origin "+refs/heads/main:refs/remotes/origin/main"
-          git -C $env:OPENCLAW_GIT_DIR checkout -B baseline
-          git -C $env:OPENCLAW_GIT_DIR branch --set-upstream-to=origin/main baseline
-          "UPSTREAM=$(git -C $env:OPENCLAW_GIT_DIR rev-parse --abbrev-ref --symbolic-full-ref "@{upstream}" 2>&1)"
-          git -C $env:OPENCLAW_GIT_DIR log -1 --format='BASELINE_BRANCHED %H %s'
+          $upstream = (git -C $env:OPENCLAW_GIT_DIR `
+              -c branch.main.remote=origin -c branch.main.merge=refs/heads/main `
+              rev-parse --symbolic-full-name "main@{upstream}" 2>&1 | Out-String).Trim()
+          "UPSTREAM_REF=$upstream"
+          if ($upstream -ne "refs/remotes/origin/main") { throw "no dev tracking ref for --sha (got: $upstream)" }
+          "HEAD_STATE=$(git -C $env:OPENCLAW_GIT_DIR rev-parse --abbrev-ref HEAD)"
 
           git -C $env:OPENCLAW_GIT_DIR remote add fork https://github.com/${{ inputs.candidate_repo }}.git
           git -C $env:OPENCLAW_GIT_DIR fetch --depth 50 fork ${{ inputs.candidate_sha }}
