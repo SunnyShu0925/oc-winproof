@@ -1,0 +1,117 @@
+name: Windows managed-upgrade contrast proof (PR #217760 / issue #217717)
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: "OpenClaw baseline ref (v2026.12.8, the latest stable)"
+        required: true
+        default: "v2026.12.8"
+      new_repo:
+        description: "Repository containing the PR-head checkout"
+        required: true
+        default: "SunnyShu0925/openclaw"
+      new_ref:
+        description: "PR branch on that repository"
+        required: true
+        default: "fix/git-install-dangling-plugin-deps-217717"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-managed-upgrade-proof:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout proof harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout v2026.12.8 baseline
+        uses: actions/checkout@v4
+        with:
+          repository: openclaw/openclaw
+          ref: ${{ inputs.old_ref }}
+          path: openclaw-old
+          fetch-depth: 1
+
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.new_repo }}
+          ref: ${{ inputs.new_ref }}
+          path: openclaw-new
+          fetch-depth: 1
+
+      - name: Report identity
+        shell: pwsh
+        run: |
+          Write-Host "OLD (v2026.12.8):"
+          git -C openclaw-old rev-parse HEAD
+          git -C openclaw-old log -1 --format='%H %s'
+          Write-Host "NEW (PR head):"
+          git -C openclaw-new rev-parse HEAD
+          git -C openclaw-new log -1 --format='%H %s'
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable pnpm
+        shell: pwsh
+        run: |
+          corepack enable
+          corepack install
+
+      # pnpm install is needed because store.ts imports @openclaw/* workspace packages
+      # and sibling src/* modules — we only need the workspace links, not a full build.
+      - name: Install dependencies — baseline
+        working-directory: openclaw-old
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Install dependencies — PR head
+        working-directory: openclaw-new
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify real NTFS junctions on this runner
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP "junction-probe"
+          New-Item -ItemType Directory -Force -Path "$probe\target" | Out-Null
+          "probe" | Set-Content "$probe\target\f.txt"
+          New-Item -ItemType Junction -Path "$probe\link" -Target "$probe\target" | Out-Null
+          $item = Get-Item "$probe\link" -Force
+          "linkType=$($item.LinkType) target=$($item.Target)"
+          if ($item.LinkType -ne "Junction") { throw "runner did not create a real NTFS junction" }
+          Remove-Item -Recurse -Force $probe
+
+      - name: Compare — OLD store (v2026.12.8, no rebaseStagingLinks)
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\out\old-store.txt"
+          New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
+          node --import tsx "$env:GITHUB_WORKSPACE\proofs\217717\compare-managed-upgrade.mts" `
+            "$env:GITHUB_WORKSPACE\openclaw-old" `
+            "$env:GITHUB_WORKSPACE\openclaw-new" 2>&1 |
+            Tee-Object -FilePath $log
+          # The contrast is deliberate: the OLD store is expected to FAIL every junction assertion,
+          # while the NEW store must PASS them. A nonzero exit from the harness here means both sides
+          # passed — i.e. the fix doesn't show a contrast. That is still a proof outcome, not a CI
+          # failure. Do NOT throw on nonzero exit code.
+          "harness exit=$LASTEXITCODE"
+          exit 0
+
+      - name: Upload proof artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-managed-upgrade-217717
+          path: proofs/217717/out/
+          retention-days: 30
+          if-no-files-found: ignore
