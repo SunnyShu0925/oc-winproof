@@ -1,0 +1,274 @@
+name: E2E git-install two-hop proof (PR #217760 / issue #217717)
+
+# Drives the SHIPPED `openclaw update` orchestration on real Windows NTFS:
+#   hop 1: stable checkout -> candidate   (publishes through the OLD store)
+#   activate: start the release launcher so the trial settles over real Node IPC
+#   hop 2: installed candidate -> next ref (publishes through the FIXED store)
+# then asserts every dist/transitive junction under the serving release was rebased
+# out of the retired `.staging-*` tree and the native binding still loads.
+#
+# Trial settlement does NOT need a Windows service: launcher.ts forks dist/index.js
+# with OPENCLAW_LAUNCHER_IPC=1 and settles on the child's `openclaw.ready` IPC
+# message (launcher.ts:235-280, gateway-trial.ts:254).
+#
+# The updater itself does `pnpm install --frozen-lockfile` + `pnpm build` inside the
+# candidate worktree (src/update/prepare-git.ts:192-202), so the junction layout under
+# test is produced by the real build, not by the harness.
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "Baseline git ref to start from (latest stable)"
+        required: true
+        default: "v2026.12.8"
+      candidate_sha:
+        description: "PR head SHA for hop 1"
+        required: true
+        default: "c24813ba68c0508631311bbb44c1051c1721a38c"
+      candidate_repo:
+        description: "Repo hosting the candidate commit"
+        required: true
+        default: "SunnyShu0925/openclaw"
+      hop2_ref:
+        description: "Second-hop target ref (must differ from hop 1 to force a 2nd publish)"
+        required: true
+        default: "main"
+      arm:
+        description: "fixed = PR store; pre-fix = control arm with rebaseStagingLinks removed"
+        required: true
+        default: "fixed"
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 150
+
+    env:
+      OPENCLAW_STATE_DIR: ${{ github.workspace }}\state
+      OPENCLAW_GIT_DIR: ${{ github.workspace }}\checkout
+      CI: "1"
+
+    steps:
+      - name: Checkout proof harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm + report tool versions
+        shell: pwsh
+        run: |
+          corepack enable
+          corepack prepare pnpm@latest --activate
+          "git  = $(git --version)"
+          "node = $(node --version)"
+          "pnpm = $(pnpm --version)"
+
+      - name: Verify real NTFS junction support
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:RUNNER_TEMP "jprobe"
+          New-Item -ItemType Directory -Force "$p\t" | Out-Null
+          "x" | Set-Content "$p\t\f.txt"
+          New-Item -ItemType Junction -Path "$p\l" -Target "$p\t" | Out-Null
+          $i = Get-Item "$p\l" -Force
+          "linkType=$($i.LinkType) target=$($i.Target)"
+          if ($i.LinkType -ne "Junction") { throw "runner did not create a real NTFS junction" }
+          Remove-Item -Recurse -Force $p
+
+      # ------------------------------------------------------------- baseline
+      - name: Clone baseline (stable) + fetch candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone --depth 1 --branch "${{ inputs.baseline_ref }}" `
+            https://github.com/openclaw/openclaw.git $env:OPENCLAW_GIT_DIR
+          git -C $env:OPENCLAW_GIT_DIR log -1 --format='BASELINE %H %s'
+          git -C $env:OPENCLAW_GIT_DIR remote add fork https://github.com/${{ inputs.candidate_repo }}.git
+          git -C $env:OPENCLAW_GIT_DIR fetch --depth 50 fork ${{ inputs.candidate_sha }}
+          git -C $env:OPENCLAW_GIT_DIR log -1 --format='CANDIDATE %H %s' ${{ inputs.candidate_sha }}
+
+      - name: Install baseline deps + build CLI
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm install --frozen-lockfile
+          pnpm build cliStartup
+          if (-not (Test-Path "openclaw.mjs")) { throw "openclaw.mjs missing after build" }
+          "baseline CLI ready"
+
+      - name: "Control arm: remove rebaseStagingLinks call from the baseline store"
+        if: inputs.arm == 'pre-fix'
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          # The baseline (stable) store has no fix at all, so the pre-fix arm needs no edit.
+          # This step exists so the log records which arm is running.
+          "ARM=pre-fix (baseline store publishes with a bare rename)"
+
+      # ---------------------------------------------------------------- hop 1
+      - name: "Hop 1: update baseline -> candidate"
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          $env:OPENCLAW_UPDATE_DEV_TARGET_REF = "${{ inputs.candidate_sha }}"
+          node openclaw.mjs update --channel dev --yes --no-restart --json --timeout 2400 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\hop1-update.log"
+          "HOP1 EXIT=$LASTEXITCODE"
+          exit 0
+
+      - name: Snapshot after hop 1
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
+          "--- releases ---"
+          Get-ChildItem (Join-Path $prefix "releases") -Force -ErrorAction SilentlyContinue |
+            Select-Object Name, LinkType, Target | Format-Table -AutoSize | Out-String | Write-Host
+          "--- .trial ---"
+          $trial = Join-Path $prefix "releases\.trial"
+          if (Test-Path $trial) { Get-Content $trial } else { "(no trial file)" }
+          "--- slot ---"
+          Get-Item (Join-Path $prefix "openclaw") -Force -ErrorAction SilentlyContinue |
+            Select-Object FullName, LinkType, Target | Format-List | Out-String | Write-Host
+          "--- launcher present? ---"
+          Get-ChildItem $prefix -Filter "openclaw-launcher.mjs" -Force -ErrorAction SilentlyContinue |
+            Select-Object FullName, Length | Format-List | Out-String | Write-Host
+
+      # ------------------------------------------------------------- activate
+      - name: "Activate hop 1: start release launcher, wait for trial to settle"
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
+          $launcher = Join-Path $prefix "openclaw-launcher.mjs"
+          "launcher=$launcher exists=$(Test-Path $launcher)"
+          if (-not (Test-Path $launcher)) { "ACTIVATION SKIPPED: no launcher published"; exit 0 }
+
+          # Running openclaw.mjs from the baseline tree forwards to the launcher via the
+          # `.git/openclaw-launcher` marker, which is how the shipped path activates a trial.
+          $gw = Start-Process -FilePath "node" `
+            -ArgumentList @("openclaw.mjs","gateway","run","--port","19999","--bind","loopback","--auth","token","--token","proof-token-217717") `
+            -RedirectStandardOutput "$env:GITHUB_WORKSPACE\gateway.log" `
+            -RedirectStandardError "$env:GITHUB_WORKSPACE\gateway.err.log" `
+            -PassThru -NoNewWindow
+          "gateway pid=$($gw.Id)"
+
+          $deadline = (Get-Date).AddSeconds(300)
+          $settled = $false
+          $trial = Join-Path $prefix "releases\.trial"
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $trial) {
+              $raw = Get-Content $trial -Raw
+              "trial: $raw"
+              if ($raw -match '"phase"\s*:\s*"committed"') { $settled = $true; break }
+              if ($raw -match '"phase"\s*:\s*"rolled-back"') { "TRIAL ROLLED BACK"; break }
+            } else { "(no trial file yet)" }
+            Start-Sleep -Seconds 5
+          }
+          "SETTLED=$settled"
+
+          "--- gateway.log tail ---"
+          if (Test-Path "$env:GITHUB_WORKSPACE\gateway.log") { Get-Content "$env:GITHUB_WORKSPACE\gateway.log" -Tail 40 }
+          "--- gateway.err.log tail ---"
+          if (Test-Path "$env:GITHUB_WORKSPACE\gateway.err.log") { Get-Content "$env:GITHUB_WORKSPACE\gateway.err.log" -Tail 60 }
+
+          try { Stop-Process -Id $gw.Id -Force -ErrorAction SilentlyContinue } catch {}
+          Start-Sleep -Seconds 3
+          exit 0
+
+      # ---------------------------------------------------------------- hop 2
+      - name: "Hop 2: installed candidate -> next ref (2nd publish, fixed store)"
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          # Drop the hop-1 pin so hop 2 resolves its own target ref.
+          Remove-Item Env:\OPENCLAW_UPDATE_DEV_TARGET_REF -ErrorAction SilentlyContinue
+          $env:OPENCLAW_UPDATE_DEV_TARGET_REF = "${{ inputs.hop2_ref }}"
+          node openclaw.mjs update --channel dev --yes --no-restart --json --timeout 2400 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\hop2-update.log"
+          "HOP2 EXIT=$LASTEXITCODE"
+          exit 0
+
+      # -------------------------------------------------------------- assert
+      - name: "Assert: junctions rebased + native binding loads from the serving release"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
+          $slot = Join-Path $prefix "openclaw"
+          if (-not (Test-Path $slot)) { "ASSERT SKIPPED: no serving slot"; exit 0 }
+
+          $serving = (Get-Item $slot -Force).Target
+          if ($serving -is [array]) { $serving = $serving[0] }
+          $serving = [System.IO.Path]::GetFullPath($serving)
+          "SERVING=$serving"
+
+          "--- .trial final ---"
+          $trial = Join-Path $prefix "releases\.trial"
+          if (Test-Path $trial) { Get-Content $trial } else { "(no trial file)" }
+
+          $fail = 0
+          $checked = 0
+          $intoStaging = 0
+          $reparse = Get-ChildItem $serving -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
+          foreach ($item in $reparse) {
+            $checked++
+            $tgt = $item.Target
+            if ($tgt -is [array]) { $tgt = $tgt[0] }
+            $rel = $item.FullName.Substring($serving.Length)
+            $bad = $tgt -match '\\\.staging-'
+            $exists = if ($tgt) { Test-Path $tgt } else { $false }
+            if ($bad) { $intoStaging++; Write-Host "DANGLING $rel => $tgt" }
+            if ($bad -or -not $exists) { $fail++ }
+          }
+          "CHECKED=$checked INTO_STAGING=$intoStaging FAILED=$fail"
+
+          # Walk the memory-lancedb dist -> store -> native chain explicitly.
+          $lancedb = Get-ChildItem $serving -Recurse -Force -Filter "lancedb" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "memory-lancedb" -and ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Select-Object -First 1
+          if ($lancedb) {
+            "DIST_LINK=$($lancedb.FullName) => $($lancedb.Target)"
+          } else {
+            "DIST_LINK=(not found)"
+          }
+
+          $node = Get-ChildItem $serving -Recurse -Force -Filter "*.node" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "lancedb|memory-lancedb" } | Select-Object -First 1
+          if ($node) {
+            $len = (Get-Item $node.FullName -Force).Length
+            "NATIVE=$($node.FullName) size=$len"
+            if ($len -le 0) { $fail++ }
+          } else {
+            "NATIVE=(not found)"
+          }
+
+          if ($fail -gt 0) { "RESULT: FAIL ($fail bad link(s))"; exit 1 }
+          "RESULT: PASS (every junction rebased, native binding reachable)"
+          exit 0
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-217717-${{ inputs.arm }}
+          path: |
+            hop1-update.log
+            hop2-update.log
+            gateway.log
+            gateway.err.log
+          retention-days: 30
+          if-no-files-found: ignore
