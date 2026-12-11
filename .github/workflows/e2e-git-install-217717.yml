@@ -30,10 +30,10 @@ on:
         description: "Repo hosting the candidate commit"
         required: true
         default: "SunnyShu0925/openclaw"
-      hop2_ref:
-        description: "Second-hop target ref (must differ from hop 1 to force a 2nd publish)"
+      hop2_sha:
+        description: "Second-hop target commit (must differ from hop 1 to force a 2nd publish)"
         required: true
-        default: "main"
+        default: "e61e3383d7f9e8368a270cad9027318ab87470ef"
       arm:
         description: "fixed = PR store; pre-fix = control arm with rebaseStagingLinks removed"
         required: true
@@ -146,8 +146,11 @@ jobs:
         working-directory: ${{ github.workspace }}\checkout
         run: |
           $ErrorActionPreference = "Continue"
-          $env:OPENCLAW_UPDATE_DEV_TARGET_REF = "${{ inputs.candidate_sha }}"
-          node openclaw.mjs update --channel dev --yes --no-restart --json --timeout 2400 2>&1 |
+          # `--sha` is the only pin a non-switching (already-Git) install honours: it reaches
+          # runUpdate as params.sha -> targetRevision -> `git rev-parse <sha>^{commit}`.
+          # OPENCLAW_UPDATE_DEV_TARGET_REF only travels through firstDevSwitch, which exists
+          # only for a package->dev switch, so it is dropped for this install (run.ts:321).
+          node openclaw.mjs update --channel dev --sha ${{ inputs.candidate_sha }} --yes --no-restart --json --timeout 2400 2>&1 |
             Tee-Object "$env:GITHUB_WORKSPACE\hop1-update.log"
           "HOP1 EXIT=$LASTEXITCODE"
           exit 0
@@ -223,9 +226,12 @@ jobs:
         working-directory: ${{ github.workspace }}\checkout
         run: |
           $ErrorActionPreference = "Continue"
-          # Drop the hop-1 pin so hop 2 resolves its own target ref.
-          Remove-Item Env:\OPENCLAW_UPDATE_DEV_TARGET_REF -ErrorAction SilentlyContinue
-          $env:OPENCLAW_UPDATE_DEV_TARGET_REF = "${{ inputs.hop2_ref }}"
+          # Resolve the second target from the local object database: `--sha` short-circuits to
+          # `git rev-parse`, so the commit must already be fetched into the install checkout.
+          $hop2Sha = "${{ inputs.hop2_sha }}"
+          $fetched = git -C $env:OPENCLAW_GIT_DIR fetch --depth 1 origin $hop2Sha 2>&1
+          if ($LASTEXITCODE -ne 0) { "fetch of $hop2Sha failed: $fetched" } else { "fetched $hop2Sha" }
+          "hop2 rev-parse: $(git -C $env:OPENCLAW_GIT_DIR rev-parse $hop2Sha)"
           # An installed updater is the SERVING release's own entry. Run it by path rather than
           # relying on the worktree's `.git/openclaw-launcher` marker, so hop 2 cannot silently
           # fall back to the baseline tree that started hop 1.
@@ -234,7 +240,7 @@ jobs:
           "HOP2_ENTRY=$entry exists=$(Test-Path $entry)"
           if (-not (Test-Path $entry)) { Write-Host "::error::no serving release to update from"; exit 1 }
           "HOP2_SERVING_TARGET=$((Get-Item $servingSlot -Force).Target)"
-          node $entry update --channel dev --yes --no-restart --json --timeout 2400 2>&1 |
+          node $entry update --channel dev --sha $hop2Sha --yes --no-restart --json --timeout 2400 2>&1 |
             Tee-Object "$env:GITHUB_WORKSPACE\hop2-update.log"
           "HOP2 EXIT=$LASTEXITCODE"
           exit 0
@@ -309,10 +315,13 @@ jobs:
           $hop2Json = if (Test-Path "$env:GITHUB_WORKSPACE\hop2-update.log") { Get-Content "$env:GITHUB_WORKSPACE\hop2-update.log" -Raw } else { "{}" }
           try {
             $hop2 = $hop2Json | ConvertFrom-Json
-            $hop1Build = if (Test-Path $hop1Trial) { (Get-Content $hop1Trial -Raw | ConvertFrom-Json).buildId } else { "" }
-            "HOP1_BUILDID=$hop1Build"
-            "HOP2_BEFORE_BUILDID=$($hop2.before.buildId)"
-            "HOP2_RAN_HOP1_RELEASE=$($hop1Build -ne "" -and $hop2.before.buildId -eq $hop1Build)"
+            $hop1Build = ""
+            if (Test-Path $hop1Trial) { $hop1Build = (Get-Content $hop1Trial -Raw | ConvertFrom-Json).buildId }
+            $hop2Build = $hop2.before.buildId
+            $ranHop1 = (-not [string]::IsNullOrEmpty($hop1Build)) -and ($hop2Build -eq $hop1Build)
+            Write-Host "HOP1_BUILDID=$hop1Build"
+            Write-Host "HOP2_BEFORE_BUILDID=$hop2Build"
+            Write-Host "HOP2_RAN_HOP1_RELEASE=$ranHop1"
           } catch { "HOP2_JSON_PARSE_FAILED" }
 
           $analyzer = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\analyze-release.mjs"
