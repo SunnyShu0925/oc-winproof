@@ -169,7 +169,10 @@ jobs:
           Get-ChildItem $prefix -Filter "openclaw-launcher.mjs" -Force -ErrorAction SilentlyContinue |
             Select-Object FullName, Length | Format-List | Out-String | Write-Host
 
-      # ------------------------------------------------------------- activate
+          # Save the hop-1 trial so the assert can prove hop 2 ran from that release.
+          $trial = Join-Path $prefix "releases\.trial"
+          if (Test-Path $trial) { Copy-Item $trial "$env:GITHUB_WORKSPACE\hop1-trial.json" -Force }
+
       - name: "Activate hop 1: start release launcher, wait for trial to settle"
         shell: pwsh
         working-directory: ${{ github.workspace }}\checkout
@@ -178,7 +181,7 @@ jobs:
           $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
           $launcher = Join-Path $prefix "openclaw-launcher.mjs"
           "launcher=$launcher exists=$(Test-Path $launcher)"
-          if (-not (Test-Path $launcher)) { "ACTIVATION SKIPPED: no launcher published"; exit 0 }
+          if (-not (Test-Path $launcher)) { Write-Host "::error::no launcher published"; exit 1 }
 
           # Running openclaw.mjs from the baseline tree forwards to the launcher via the
           # `.git/openclaw-launcher` marker, which is how the shipped path activates a trial.
@@ -223,7 +226,15 @@ jobs:
           # Drop the hop-1 pin so hop 2 resolves its own target ref.
           Remove-Item Env:\OPENCLAW_UPDATE_DEV_TARGET_REF -ErrorAction SilentlyContinue
           $env:OPENCLAW_UPDATE_DEV_TARGET_REF = "${{ inputs.hop2_ref }}"
-          node openclaw.mjs update --channel dev --yes --no-restart --json --timeout 2400 2>&1 |
+          # An installed updater is the SERVING release's own entry. Run it by path rather than
+          # relying on the worktree's `.git/openclaw-launcher` marker, so hop 2 cannot silently
+          # fall back to the baseline tree that started hop 1.
+          $servingSlot = Join-Path $env:OPENCLAW_STATE_DIR "git-install\openclaw"
+          $entry = Join-Path $servingSlot "openclaw.mjs"
+          "HOP2_ENTRY=$entry exists=$(Test-Path $entry)"
+          if (-not (Test-Path $entry)) { Write-Host "::error::no serving release to update from"; exit 1 }
+          "HOP2_SERVING_TARGET=$((Get-Item $servingSlot -Force).Target)"
+          node $entry update --channel dev --yes --no-restart --json --timeout 2400 2>&1 |
             Tee-Object "$env:GITHUB_WORKSPACE\hop2-update.log"
           "HOP2 EXIT=$LASTEXITCODE"
           exit 0
@@ -264,95 +275,84 @@ jobs:
           exit 0
 
       # -------------------------------------------------------------- assert
-      - name: "Assert: junctions rebased + native binding loads from the serving release"
+      - name: "Assert: T+1 old-store release vs T+2 candidate-store release"
         if: inputs.mode == 'full'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
           $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
           $slot = Join-Path $prefix "openclaw"
-          if (-not (Test-Path $slot)) { "ASSERT SKIPPED: no serving slot"; exit 0 }
+          if (-not (Test-Path $slot)) { Write-Host "::error::no serving slot"; exit 1 }
 
           $serving = (Get-Item $slot -Force).Target
           if ($serving -is [array]) { $serving = $serving[0] }
-          $serving = [System.IO.Path]::GetFullPath($serving)
-          "SERVING_AFTER_HOP2=$serving"
+          "SERVING_AFTER_HOP2=$([System.IO.Path]::GetFullPath($serving))"
 
-          "--- .trial final ---"
           $trialPath = Join-Path $prefix "releases\.trial"
           $trialRaw = if (Test-Path $trialPath) { Get-Content $trialPath -Raw } else { "{}" }
-          $trialRaw
-          $trialObj = $trialRaw | ConvertFrom-Json
+          "TRIAL_FINAL=$trialRaw"
+          $trial = $trialRaw | ConvertFrom-Json
 
-          # T+1 = hop 1 release, published by the updater that was INSTALLED (v2026.12.8).
-          # T+2 = hop 2 release, published by the NOW-SERVING (candidate) updater.
-          # Both live on this machine, in this run: the only variable is which store published.
-          $relT1 = [System.IO.Path]::GetFullPath($prefix + "\" + $trialObj.previous)
-          $relT2 = [System.IO.Path]::GetFullPath($prefix + "\" + $trialObj.target)
+          # `previous` is absolute when hop 1 converted a worktree; `target` is relative.
+          $resolve = {
+            param($p)
+            if ([System.IO.Path]::IsPathRooted($p)) { [System.IO.Path]::GetFullPath($p) }
+            else { [System.IO.Path]::GetFullPath((Join-Path $prefix $p)) }
+          }
+          $relT1 = & $resolve $trial.previous
+          $relT2 = & $resolve $trial.target
           "T1_RELEASE=$relT1"
           "T2_RELEASE=$relT2"
 
+          # Prove hop 2 ran the hop-1 release, not the baseline tree that ran hop 1.
+          $hop1Trial = "$env:GITHUB_WORKSPACE\hop1-trial.json"
+          $hop2Json = if (Test-Path "$env:GITHUB_WORKSPACE\hop2-update.log") { Get-Content "$env:GITHUB_WORKSPACE\hop2-update.log" -Raw } else { "{}" }
+          try {
+            $hop2 = $hop2Json | ConvertFrom-Json
+            $hop1Build = if (Test-Path $hop1Trial) { (Get-Content $hop1Trial -Raw | ConvertFrom-Json).buildId } else { "" }
+            "HOP1_BUILDID=$hop1Build"
+            "HOP2_BEFORE_BUILDID=$($hop2.before.buildId)"
+            "HOP2_RAN_HOP1_RELEASE=$($hop1Build -ne "" -and $hop2.before.buildId -eq $hop1Build)"
+          } catch { "HOP2_JSON_PARSE_FAILED" }
+
+          $analyzer = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\analyze-release.mjs"
+
           function Measure-Release([string]$label, [string]$root) {
-            if (-not (Test-Path $root)) { "$label MISSING=$root"; return [pscustomobject]@{Label=$label;Checked=0;IntoStaging=0;Missing=0;Native=0} }
-            $checked = 0; $into = 0; $missing = 0
-            $links = Get-ChildItem $root -Recurse -Force -ErrorAction SilentlyContinue |
-              Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
-            foreach ($l in $links) {
-              $checked++
-              $t = $l.Target
-              if ($t -is [array]) { $t = $t[0] }
-              if ($t -match '\\\.staging-') { $into++ }
-              elseif (-not (Test-Path $t)) { $missing++ }
-            }
-            $native = Get-ChildItem $root -Recurse -Force -Filter "*.node" -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match "lancedb|memory-lancedb" } | Select-Object -First 1
-            $nativeLen = if ($native) { (Get-Item $native.FullName -Force).Length } else { 0 }
-            "$label links=$checked into_staging=$into missing_target=$missing native_bytes=$nativeLen"
-            return [pscustomobject]@{Label=$label;Checked=$checked;IntoStaging=$into;Missing=$missing;Native=$nativeLen;NativePath=$native.FullName}
+            Write-Host "===== $label :: $root ====="
+            $json = & node $analyzer $root 2>&1 | Out-String
+            Write-Host $json
+            $exit = $LASTEXITCODE
+            $line = ($json -split "`n" | Where-Object { $_ -match "^SUMMARY " } | Select-Object -Last 1)
+            Write-Host "ANALYZER_EXIT=$exit"
+            return $line
           }
 
-          $a = Measure-Release "T1(old-store)" $relT1
-          $b = Measure-Release "T2(candidate-store)" $relT2
+          $s1 = Measure-Release "T1 published by INSTALLED v2026.12.8 store" $relT1
+          $s2 = Measure-Release "T2 published by SERVING candidate store" $relT2
 
-          # The reported symptom is exactly this load: the plugin's own node_modules junction
-          # resolves through the pnpm store to the platform native package. Node resolves the
-          # realpath, so a junction into .staging-* cannot find the binding.
           function Test-NativeLoad([string]$label, [string]$root) {
             $p = Join-Path $root "dist\extensions\memory-lancedb\node_modules\@lancedb\lancedb"
-            if (-not (Test-Path $p)) { "$label LOAD=SKIP (no @lancedb/lancedb under $root)"; return $null }
+            if (-not (Test-Path $p)) { Write-Host "$label LOAD=SKIP (no @lancedb/lancedb)"; return 9 }
             $js = "try{const m=require(process.argv[1]);console.log('LOADED keys='+Object.keys(m).length)}catch(e){console.log('LOAD_FAILED '+String(e.message).split(String.fromCharCode(10))[0]);process.exit(3)}"
             $out = (& node -e $js $p 2>&1 | Out-String).Trim()
             $code = $LASTEXITCODE
-            "$label LOAD_EXIT=$code :: $out"
-            return [pscustomobject]@{ Code = $code; Out = $out }
+            Write-Host "$label LOAD_EXIT=$code :: $out"
+            return $code
           }
-          $l1 = Test-NativeLoad "T1(old-store)" $relT1
-          $l2 = Test-NativeLoad "T2(candidate-store)" $relT2
+          $l1 = Test-NativeLoad "T1" $relT1
+          $l2 = Test-NativeLoad "T2" $relT2
 
-          # memory-lancedb dist -> store -> native chain under the T+2 release.
-          if ($b.NativePath) {
-            $chain = Get-ChildItem $relT2 -Recurse -Force -Filter "lancedb" -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match "memory-lancedb" -and ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-              Select-Object -First 1
-            if ($chain) { "T2_DIST_LINK=$($chain.Target)" }
+          # PASS requires the T+2 release (published by the fixed store) to be clean.
+          $ok = ($s2 -match "into_staging=0 ") -and ($s2 -match "missing=0 ") -and ($l2 -eq 0)
+          "T1_SUMMARY=$s1"
+          "T2_SUMMARY=$s2"
+          "T1_NATIVE_LOAD_EXIT=$l1 T2_NATIVE_LOAD_EXIT=$l2"
+          if ($ok) {
+            "RESULT: PASS ($s2 ; T2 load_exit=0 ; T1 $s1)"
+            exit 0
           }
-
-          # The discriminator is T+2: published by the candidate store.
-          $fail = 0
-          if ($b.Checked -eq 0) { "WARN: T2 release exposed no junctions to inspect" }
-          if ($b.IntoStaging -gt 0) { $fail++ }
-          if ($b.Missing -gt 0) { $fail++ }
-          if ($b.Native -le 0) { $fail++ }
-
-          $t1Reproduced = ($a.IntoStaging -gt 0)
-          "T1_REPRODUCED_OLD_STORE=$t1Reproduced"
-          if ($l2 -and $l2.Code -ne 0) { $fail++ }
-          if ($fail -gt 0) {
-            "RESULT: FAIL (T2 into_staging=$($b.IntoStaging) missing=$($b.Missing) native=$($b.Native) load_exit=$($l2.Code))"
-            exit 1
-          }
-          "RESULT: PASS (T1 old store left $($a.IntoStaging) dangling + load_exit=$($l1.Code); T2 candidate store left 0, native=$($b.Native) bytes, load_exit=$($l2.Code))"
-          exit 0
+          "RESULT: FAIL ($s2 ; T2 load_exit=$l2 ; T1 $s1)"
+          exit 1
 
       - name: Upload logs
         if: always()
