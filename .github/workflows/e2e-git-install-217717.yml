@@ -210,6 +210,7 @@ jobs:
 
           try { Stop-Process -Id $gw.Id -Force -ErrorAction SilentlyContinue } catch {}
           Start-Sleep -Seconds 3
+          if ($settled -ne $true) { Write-Host "::error::hop 1 trial did not commit"; exit 1 }
           exit 0
 
       # ---------------------------------------------------------------- hop 2
@@ -227,6 +228,41 @@ jobs:
           "HOP2 EXIT=$LASTEXITCODE"
           exit 0
 
+      # ------------------------------------------------------- activate hop 2
+      - name: "Activate hop 2: start launcher again so the 2nd trial commits"
+        if: inputs.mode == 'full'
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
+          $gw = Start-Process -FilePath "node" `
+            -ArgumentList @("openclaw.mjs","gateway","run","--port","19999","--bind","loopback","--auth","token","--token","proof-token-217717","--allow-unconfigured") `
+            -RedirectStandardOutput "$env:GITHUB_WORKSPACE\gateway2.log" `
+            -RedirectStandardError "$env:GITHUB_WORKSPACE\gateway2.err.log" `
+            -PassThru -NoNewWindow
+          "gateway pid=$($gw.Id)"
+
+          $deadline = (Get-Date).AddSeconds(300)
+          $settled = $false
+          $trial = Join-Path $prefix "releases\.trial"
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $trial) {
+              $raw = Get-Content $trial -Raw
+              "trial: $raw"
+              if ($raw -match '"phase"\s*:\s*"committed"') { $settled = $true; break }
+              if ($raw -match '"phase"\s*:\s*"rolled-back"') { "TRIAL ROLLED BACK"; break }
+            } else { "(no trial file)" }
+            Start-Sleep -Seconds 5
+          }
+          "SETTLED2=$settled"
+          "--- gateway2.err.log tail ---"
+          if (Test-Path "$env:GITHUB_WORKSPACE\gateway2.err.log") { Get-Content "$env:GITHUB_WORKSPACE\gateway2.err.log" -Tail 40 }
+          try { Stop-Process -Id $gw.Id -Force -ErrorAction SilentlyContinue } catch {}
+          Start-Sleep -Seconds 3
+          if ($settled -ne $true) { Write-Host "::error::hop 2 trial did not commit"; exit 1 }
+          exit 0
+
       # -------------------------------------------------------------- assert
       - name: "Assert: junctions rebased + native binding loads from the serving release"
         if: inputs.mode == 'full'
@@ -240,51 +276,66 @@ jobs:
           $serving = (Get-Item $slot -Force).Target
           if ($serving -is [array]) { $serving = $serving[0] }
           $serving = [System.IO.Path]::GetFullPath($serving)
-          "SERVING=$serving"
+          "SERVING_AFTER_HOP2=$serving"
 
           "--- .trial final ---"
-          $trial = Join-Path $prefix "releases\.trial"
-          if (Test-Path $trial) { Get-Content $trial } else { "(no trial file)" }
+          $trialPath = Join-Path $prefix "releases\.trial"
+          $trialRaw = if (Test-Path $trialPath) { Get-Content $trialPath -Raw } else { "{}" }
+          $trialRaw
+          $trialObj = $trialRaw | ConvertFrom-Json
 
+          # T+1 = hop 1 release, published by the updater that was INSTALLED (v2026.12.8).
+          # T+2 = hop 2 release, published by the NOW-SERVING (candidate) updater.
+          # Both live on this machine, in this run: the only variable is which store published.
+          $relT1 = [System.IO.Path]::GetFullPath($prefix + "\" + $trialObj.previous)
+          $relT2 = [System.IO.Path]::GetFullPath($prefix + "\" + $trialObj.target)
+          "T1_RELEASE=$relT1"
+          "T2_RELEASE=$relT2"
+
+          function Measure-Release([string]$label, [string]$root) {
+            if (-not (Test-Path $root)) { "$label MISSING=$root"; return [pscustomobject]@{Label=$label;Checked=0;IntoStaging=0;Missing=0;Native=0} }
+            $checked = 0; $into = 0; $missing = 0
+            $links = Get-ChildItem $root -Recurse -Force -ErrorAction SilentlyContinue |
+              Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
+            foreach ($l in $links) {
+              $checked++
+              $t = $l.Target
+              if ($t -is [array]) { $t = $t[0] }
+              if ($t -match '\\\.staging-') { $into++ }
+              elseif (-not (Test-Path $t)) { $missing++ }
+            }
+            $native = Get-ChildItem $root -Recurse -Force -Filter "*.node" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "lancedb|memory-lancedb" } | Select-Object -First 1
+            $nativeLen = if ($native) { (Get-Item $native.FullName -Force).Length } else { 0 }
+            "$label links=$checked into_staging=$into missing_target=$missing native_bytes=$nativeLen"
+            return [pscustomobject]@{Label=$label;Checked=$checked;IntoStaging=$into;Missing=$missing;Native=$nativeLen;NativePath=$native.FullName}
+          }
+
+          $a = Measure-Release "T1(old-store)" $relT1
+          $b = Measure-Release "T2(candidate-store)" $relT2
+
+          # memory-lancedb dist -> store -> native chain under the T+2 release.
+          if ($b.NativePath) {
+            $chain = Get-ChildItem $relT2 -Recurse -Force -Filter "lancedb" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "memory-lancedb" -and ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+              Select-Object -First 1
+            if ($chain) { "T2_DIST_LINK=$($chain.Target)" }
+          }
+
+          # The discriminator is T+2: published by the candidate store.
           $fail = 0
-          $checked = 0
-          $intoStaging = 0
-          $reparse = Get-ChildItem $serving -Recurse -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
-          foreach ($item in $reparse) {
-            $checked++
-            $tgt = $item.Target
-            if ($tgt -is [array]) { $tgt = $tgt[0] }
-            $rel = $item.FullName.Substring($serving.Length)
-            $bad = $tgt -match '\\\.staging-'
-            $exists = if ($tgt) { Test-Path $tgt } else { $false }
-            if ($bad) { $intoStaging++; Write-Host "DANGLING $rel => $tgt" }
-            if ($bad -or -not $exists) { $fail++ }
-          }
-          "CHECKED=$checked INTO_STAGING=$intoStaging FAILED=$fail"
+          if ($b.Checked -eq 0) { "WARN: T2 release exposed no junctions to inspect" }
+          if ($b.IntoStaging -gt 0) { $fail++ }
+          if ($b.Missing -gt 0) { $fail++ }
+          if ($b.Native -le 0) { $fail++ }
 
-          # Walk the memory-lancedb dist -> store -> native chain explicitly.
-          $lancedb = Get-ChildItem $serving -Recurse -Force -Filter "lancedb" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "memory-lancedb" -and ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-            Select-Object -First 1
-          if ($lancedb) {
-            "DIST_LINK=$($lancedb.FullName) => $($lancedb.Target)"
-          } else {
-            "DIST_LINK=(not found)"
+          $t1Reproduced = ($a.IntoStaging -gt 0)
+          "T1_REPRODUCED_OLD_STORE=$t1Reproduced"
+          if ($fail -gt 0) {
+            "RESULT: FAIL (T2 into_staging=$($b.IntoStaging) missing=$($b.Missing) native=$($b.Native))"
+            exit 1
           }
-
-          $node = Get-ChildItem $serving -Recurse -Force -Filter "*.node" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "lancedb|memory-lancedb" } | Select-Object -First 1
-          if ($node) {
-            $len = (Get-Item $node.FullName -Force).Length
-            "NATIVE=$($node.FullName) size=$len"
-            if ($len -le 0) { $fail++ }
-          } else {
-            "NATIVE=(not found)"
-          }
-
-          if ($fail -gt 0) { "RESULT: FAIL ($fail bad link(s))"; exit 1 }
-          "RESULT: PASS (every junction rebased, native binding reachable)"
+          "RESULT: PASS (T1 old store left $($a.IntoStaging) dangling; T2 candidate store left 0, native=$($b.Native) bytes)"
           exit 0
 
       - name: Upload logs
