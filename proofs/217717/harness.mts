@@ -7,9 +7,10 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const storePath = path.resolve(process.argv[2]);
-const store = await import(storePath);
+const store = await import(pathToFileURL(storePath).href);
 
 console.log(`platform: ${process.platform} ${process.arch} node ${process.version}`);
 console.log(`store module: ${storePath}`);
