@@ -96,6 +96,16 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.baseline_ref }}" `
             https://github.com/openclaw/openclaw.git $env:OPENCLAW_GIT_DIR
           git -C $env:OPENCLAW_GIT_DIR log -1 --format='BASELINE %H %s'
+
+          # `--sha` is the only pin a non-switching Git install honours, but it refuses a
+          # detached HEAD: it reads status.git.upstream first (update/cli.ts:393-399).
+          # Put the baseline tree on a branch that tracks origin/main without changing bytes.
+          git -C $env:OPENCLAW_GIT_DIR fetch --depth 1 origin "+refs/heads/main:refs/remotes/origin/main"
+          git -C $env:OPENCLAW_GIT_DIR checkout -B baseline
+          git -C $env:OPENCLAW_GIT_DIR branch --set-upstream-to=origin/main baseline
+          "UPSTREAM=$(git -C $env:OPENCLAW_GIT_DIR rev-parse --abbrev-ref --symbolic-full-ref "@{upstream}" 2>&1)"
+          git -C $env:OPENCLAW_GIT_DIR log -1 --format='BASELINE_BRANCHED %H %s'
+
           git -C $env:OPENCLAW_GIT_DIR remote add fork https://github.com/${{ inputs.candidate_repo }}.git
           git -C $env:OPENCLAW_GIT_DIR fetch --depth 50 fork ${{ inputs.candidate_sha }}
           git -C $env:OPENCLAW_GIT_DIR log -1 --format='CANDIDATE %H %s' ${{ inputs.candidate_sha }}
