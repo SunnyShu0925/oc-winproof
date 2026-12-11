@@ -110,14 +110,21 @@ jobs:
           if (-not (Test-Path "openclaw.mjs")) { throw "openclaw.mjs missing after build" }
           "baseline CLI ready"
 
-      - name: "Control arm: remove rebaseStagingLinks call from the baseline store"
-        if: inputs.arm == 'pre-fix'
+      - name: Report arm identity
         shell: pwsh
         working-directory: ${{ github.workspace }}\checkout
         run: |
-          # The baseline (stable) store has no fix at all, so the pre-fix arm needs no edit.
-          # This step exists so the log records which arm is running.
-          "ARM=pre-fix (baseline store publishes with a bare rename)"
+          # The arm is selected by candidate_sha, not by patching here:
+          #   fixed   = PR head  c24813ba68c (rebaseStagingLinks active)
+          #   pre-fix = proof/217717-prefix 7e7f6cb (same tree, rebase is a no-op)
+          # Both hops then publish through whichever store the candidate carries.
+          "ARM=${{ inputs.arm }}"
+          "CANDIDATE_SHA=${{ inputs.candidate_sha }}"
+          git -C $env:OPENCLAW_GIT_DIR log -1 --format='CANDIDATE %H %s' ${{ inputs.candidate_sha }}
+          $src = git -C $env:OPENCLAW_GIT_DIR show ${{ inputs.candidate_sha }}:src/update/store.ts
+          if ($src -match 'PROOF CONTROL ARM') { "candidate store: CONTROL ARM (rebase is a no-op)" }
+          elseif ($src -match 'await rebaseStagingLinks\(releaseRoot') { "candidate store: FIXED (rebase active)" }
+          else { "candidate store: NO FIX PRESENT" }
 
       # ---------------------------------------------------------------- hop 1
       - name: "Hop 1: update baseline -> candidate"
