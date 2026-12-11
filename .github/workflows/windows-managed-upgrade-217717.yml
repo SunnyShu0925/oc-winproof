@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         run: |
           corepack enable
-          corepack install
+          corepack prepare pnpm@latest --activate
 
       # pnpm install is needed because store.ts imports @openclaw/* workspace packages
       # and sibling src/* modules — we only need the workspace links, not a full build.
@@ -92,6 +92,8 @@ jobs:
           Remove-Item -Recurse -Force $probe
 
       - name: Compare — OLD store (v2026.12.8, no rebaseStagingLinks)
+        # Run from openclaw-new so `node --import tsx` resolves tsx from its devDeps.
+        working-directory: openclaw-new
         shell: pwsh
         run: |
           $log = Join-Path $env:GITHUB_WORKSPACE "proofs\217717\out\old-store.txt"
