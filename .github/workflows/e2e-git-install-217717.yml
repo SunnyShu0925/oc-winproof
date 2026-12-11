@@ -314,6 +314,21 @@ jobs:
           $a = Measure-Release "T1(old-store)" $relT1
           $b = Measure-Release "T2(candidate-store)" $relT2
 
+          # The reported symptom is exactly this load: the plugin's own node_modules junction
+          # resolves through the pnpm store to the platform native package. Node resolves the
+          # realpath, so a junction into .staging-* cannot find the binding.
+          function Test-NativeLoad([string]$label, [string]$root) {
+            $p = Join-Path $root "dist\extensions\memory-lancedb\node_modules\@lancedb\lancedb"
+            if (-not (Test-Path $p)) { "$label LOAD=SKIP (no @lancedb/lancedb under $root)"; return $null }
+            $js = "try{const m=require(process.argv[1]);console.log('LOADED keys='+Object.keys(m).length)}catch(e){console.log('LOAD_FAILED '+String(e.message).split(String.fromCharCode(10))[0]);process.exit(3)}"
+            $out = (& node -e $js $p 2>&1 | Out-String).Trim()
+            $code = $LASTEXITCODE
+            "$label LOAD_EXIT=$code :: $out"
+            return [pscustomobject]@{ Code = $code; Out = $out }
+          }
+          $l1 = Test-NativeLoad "T1(old-store)" $relT1
+          $l2 = Test-NativeLoad "T2(candidate-store)" $relT2
+
           # memory-lancedb dist -> store -> native chain under the T+2 release.
           if ($b.NativePath) {
             $chain = Get-ChildItem $relT2 -Recurse -Force -Filter "lancedb" -ErrorAction SilentlyContinue |
@@ -331,11 +346,12 @@ jobs:
 
           $t1Reproduced = ($a.IntoStaging -gt 0)
           "T1_REPRODUCED_OLD_STORE=$t1Reproduced"
+          if ($l2 -and $l2.Code -ne 0) { $fail++ }
           if ($fail -gt 0) {
-            "RESULT: FAIL (T2 into_staging=$($b.IntoStaging) missing=$($b.Missing) native=$($b.Native))"
+            "RESULT: FAIL (T2 into_staging=$($b.IntoStaging) missing=$($b.Missing) native=$($b.Native) load_exit=$($l2.Code))"
             exit 1
           }
-          "RESULT: PASS (T1 old store left $($a.IntoStaging) dangling; T2 candidate store left 0, native=$($b.Native) bytes)"
+          "RESULT: PASS (T1 old store left $($a.IntoStaging) dangling + load_exit=$($l1.Code); T2 candidate store left 0, native=$($b.Native) bytes, load_exit=$($l2.Code))"
           exit 0
 
       - name: Upload logs
