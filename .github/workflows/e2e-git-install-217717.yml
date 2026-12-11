@@ -104,6 +104,11 @@ jobs:
           # (update-git-metadata.ts:100-108). A clone of a tag has no refs/remotes/origin/main,
           # so that probe returns null. Fetch the channel ref without moving the tree off the
           # baseline, then assert the exact probe the updater will run.
+          # A tag clone rewrites `remote.origin.fetch` to the tag alone, so even after the
+          # channel ref is fetched git refuses to call it a remote-tracking branch
+          # ("upstream branch 'refs/heads/main' not stored as a remote-tracking branch").
+          # Restore the standard heads refspec; the tree does not move.
+          git -C $env:OPENCLAW_GIT_DIR config --replace-all remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
           git -C $env:OPENCLAW_GIT_DIR fetch --depth 1 origin "+refs/heads/main:refs/remotes/origin/main"
           $upstream = (git -C $env:OPENCLAW_GIT_DIR `
               -c branch.main.remote=origin -c branch.main.merge=refs/heads/main `
