@@ -47,6 +47,21 @@ async function buildLayout(releaseRoot: string, tag: string) {
   };
 }
 
+// Builds the explicit aa-outer -> zz-inner -> package chain that ClawSweeper requested.
+// The names force aa-outer to be visited before zz-inner in a readdir walk.
+async function buildChainFixture(releaseRoot: string, tag: string) {
+  const pkg = path.join(releaseRoot, "vendor", `package-${tag}`);
+  await fs.mkdir(pkg, { recursive: true });
+  await fs.writeFile(path.join(pkg, "binding.node"), `chain-bytes-${tag}`);
+  // inner: zz-inner -> staging package (directory junction)
+  const inner = path.join(releaseRoot, "vendor", "zz-inner");
+  await fs.symlink(pkg, inner, "junction");
+  // outer: aa-outer -> staging zz-inner (directory junction; name sorts before zz-inner)
+  const outer = path.join(releaseRoot, "vendor", "aa-outer");
+  await fs.symlink(inner, outer, "junction");
+  return { pkg, inner, outer };
+}
+
 async function buildControls(releaseRoot: string) {
   const ctlParent = path.join(releaseRoot, "dist", "extensions", "plugin", "node_modules");
   await fs.mkdir(ctlParent, { recursive: true });
@@ -80,6 +95,7 @@ async function show(label: string, link: string) {
 const stage1 = await store.allocateStaging({ id: "candidate" }, prefix);
 console.log(`hop1 staging root: ${stage1.path}`);
 const layout1 = await buildLayout(stage1.releaseRoot, "h1");
+const chain1 = await buildChainFixture(stage1.releaseRoot, "h1");
 const controls1 = await buildControls(stage1.releaseRoot);
 const release1 = await store.publishStaging(stage1);
 console.log(`hop1 published root: ${release1}`);
@@ -112,10 +128,47 @@ await loadChain(
   "hop1 native bytes load through dist->store->native chain",
 );
 
+// ---------- chain fixture: aa-outer -> zz-inner -> package ----------
+async function checkChain(releaseRoot: string, tag: string, hopLabel: string) {
+  const publishedOuter = path.join(releaseRoot, "vendor", "aa-outer");
+  const publishedInner = path.join(releaseRoot, "vendor", "zz-inner");
+
+  const outerInfo = await show(`${hopLabel} chain aa-outer`, publishedOuter);
+  const innerInfo = await show(`${hopLabel} chain zz-inner`, publishedInner);
+
+  check(`${hopLabel} chain zz-inner rebased out of staging`,
+    !innerInfo.resolved.includes(".staging-") && innerInfo.exists && innerInfo.reparse);
+  check(`${hopLabel} chain aa-outer rebased out of staging`,
+    !outerInfo.resolved.includes(".staging-") && outerInfo.exists && outerInfo.reparse);
+
+  // Both hops must remain directory-traversable: stat follows the link to the resolved target.
+  const outerIsDir = await fs.stat(publishedOuter).then((s) => s.isDirectory()).catch(() => false);
+  const innerIsDir = await fs.stat(publishedInner).then((s) => s.isDirectory()).catch(() => false);
+  check(`${hopLabel} chain aa-outer is a directory through the link`, outerIsDir);
+  check(`${hopLabel} chain zz-inner is a directory through the link`, innerIsDir);
+
+  // On Windows, report the NTFS LinkType so the log shows "Junction" explicitly.
+  if (process.platform === "win32") {
+    const { execSync } = await import("node:child_process");
+    for (const [name, p] of [["aa-outer", publishedOuter], ["zz-inner", publishedInner]] as const) {
+      try {
+        const lt = execSync(`powershell -NoProfile -Command "(Get-Item -Force '${p}').LinkType"`, { encoding: "utf8" }).trim();
+        console.log(`${hopLabel} chain ${name} LinkType=${lt}`);
+        check(`${hopLabel} chain ${name} LinkType is Junction`, lt === "Junction");
+      } catch { console.log(`${hopLabel} chain ${name} LinkType=unknown`); }
+    }
+  }
+
+  await loadChain(path.join(publishedOuter, "binding.node"), `chain-bytes-${tag}`, `${hopLabel} chain payload through aa-outer`);
+}
+
+await checkChain(release1, "h1", "hop1");
+
 // ---------- hop 2: subsequent update over the same prefix ----------
 const stage2 = await store.allocateStaging({ id: "candidate2" }, prefix);
 console.log(`hop2 staging root: ${stage2.path}`);
 await buildLayout(stage2.releaseRoot, "h2");
+await buildChainFixture(stage2.releaseRoot, "h2");
 await buildControls(stage2.releaseRoot);
 const release2 = await store.publishStaging(stage2);
 console.log(`hop2 published root: ${release2}`);
@@ -130,6 +183,8 @@ await loadChain(
   "native-bytes-h2",
   "hop2 native bytes load through dist->store->native chain",
 );
+
+await checkChain(release2, "h2", "hop2");
 
 // hop-1 release must still be intact after the second update
 const dist1again = await show("hop1 reference after hop2: dist junction", path.join(release1, "dist", "extensions", "memory-lancedb", "node_modules", "@lancedb", "lancedb"));

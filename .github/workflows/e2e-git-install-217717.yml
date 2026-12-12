@@ -246,6 +246,64 @@ jobs:
           if ($settled -ne $true) { Write-Host "::error::hop 1 trial did not commit"; exit 1 }
           exit 0
 
+      # ------------------------------------- candidate store: explicit link chain
+      # ClawSweeper asked for the exact aa-outer -> staging/zz-inner -> staging/package
+      # regression on native Windows NTFS, through the candidate's own publishStaging.
+      # The harness imports src/update/store.ts from the PUBLISHED candidate release (the
+      # tree the fixed store produced), builds the chain so the outer link sorts first in a
+      # readdir walk, publishes twice over one prefix, and asserts both hops keep the
+      # directory link kind (PowerShell LinkType must read "Junction") and still load bytes.
+      - name: "Chain fixture: aa-outer -> zz-inner -> package through candidate publishStaging"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:OPENCLAW_STATE_DIR "git-install"
+          $slot = Join-Path $prefix "openclaw"
+          if (-not (Test-Path $slot)) { Write-Host "::error::no serving slot"; exit 0 }
+
+          $root = (Get-Item $slot -Force).Target
+          if ($root -is [array]) { $root = $root[0] }
+          $root = [System.IO.Path]::GetFullPath($root)
+          "CHAIN_SERVING=$root"
+
+          $store = $null
+          foreach ($candidate in @(
+            (Join-Path $root "src\update\store.ts"),
+            (Join-Path $root "openclaw\src\update\store.ts")
+          )) {
+            if (Test-Path $candidate) { $store = $candidate; break }
+          }
+          if (-not $store) { Write-Host "::error::no src/update/store.ts under $root"; exit 0 }
+          $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $store))
+          "CHAIN_STORE=$store"
+          "CHAIN_REPO_ROOT=$repoRoot"
+
+          $src = Get-Content $store -Raw
+          if ($src -match 'PROOF CONTROL ARM') { "CHAIN_ARM=CONTROL (rebaseStagingLinks is a no-op)" }
+          elseif ($src -match 'await rebaseStagingLinks\(links') { "CHAIN_ARM=FIXED (collect-before-rename active)" }
+          else { "CHAIN_ARM=UNKNOWN" }
+
+          # Prefer the release's own tsx so the module graph resolves exactly as it was built.
+          $tsx = Join-Path $repoRoot "node_modules\.bin\tsx.cmd"
+          if (Test-Path $tsx) { "CHAIN_TSX=$tsx" }
+          else {
+            npm install -g tsx | Out-Null
+            $tsx = "tsx"
+            "CHAIN_TSX=global"
+          }
+
+          $log = "$env:GITHUB_WORKSPACE\harness-chain.log"
+          & $tsx --tsconfig (Join-Path $repoRoot "tsconfig.json") `
+            "$env:GITHUB_WORKSPACE\proofs\217717\harness.mts" $store 2>&1 | Tee-Object $log
+          $code = $LASTEXITCODE
+          "CHAIN_HARNESS_EXIT=$code"
+          if (Test-Path $log) {
+            if ((Get-Content $log -Raw) -match "RESULT: PASS") { "CHAIN_RESULT=PASS" } else { "CHAIN_RESULT=FAIL" }
+          } else { "CHAIN_RESULT=MISSING" }
+          # Never abort here: the control arm fails this fixture by design, and the two-hop
+          # assert below still has to run for both arms.
+          exit 0
+
       # ---------------------------------------------------------------- hop 2
       - name: "Hop 2: installed candidate -> next ref (2nd publish, fixed store)"
         if: inputs.mode == 'full'
@@ -399,16 +457,26 @@ jobs:
           }
           $chainReport | ForEach-Object { Write-Host $_ }
 
-          $ok = ($s2 -match "into_staging=0 ") -and ($s2 -match "missing=0 ") -and ($l2 -eq 0) -and $chainOk
+          # Chain fixture verdict (aa-outer -> zz-inner -> package through the candidate store).
+          $chainLog = "$env:GITHUB_WORKSPACE\harness-chain.log"
+          $chainHarness = $false
+          if (Test-Path $chainLog) {
+            $chainRaw = Get-Content $chainLog -Raw
+            $chainHarness = ($chainRaw -match "RESULT: PASS")
+            ($chainRaw -split "`n" | Where-Object { $_ -match "chain |LinkType" }) | ForEach-Object { Write-Host $_ }
+          } else { "CHAIN_HARNESS_LOG_MISSING" }
+          "CHAIN_HARNESS_PASS=$chainHarness"
+
+          $ok = ($s2 -match "into_staging=0 ") -and ($s2 -match "missing=0 ") -and ($l2 -eq 0) -and $chainOk -and $chainHarness
           "T1_SUMMARY=$s1"
           "T2_SUMMARY=$s2"
           "T1_NATIVE_LOAD_EXIT=$l1 T2_NATIVE_LOAD_EXIT=$l2"
           "CHAIN_OK=$chainOk"
           if ($ok) {
-            "RESULT: PASS ($s2 ; T2 load_exit=0 ; chain_ok=$chainOk ; T1 $s1)"
+            "RESULT: PASS ($s2 ; T2 load_exit=0 ; chain_ok=$chainOk ; chain_harness=$chainHarness ; T1 $s1)"
             exit 0
           }
-          "RESULT: FAIL ($s2 ; T2 load_exit=$l2 ; chain_ok=$chainOk ; T1 $s1)"
+          "RESULT: FAIL ($s2 ; T2 load_exit=$l2 ; chain_ok=$chainOk ; chain_harness=$chainHarness ; T1 $s1)"
           exit 1
 
       - name: Upload logs
@@ -421,5 +489,6 @@ jobs:
             hop2-update.log
             gateway.log
             gateway.err.log
+            harness-chain.log
           retention-days: 30
           if-no-files-found: ignore
