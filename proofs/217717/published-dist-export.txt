@@ -1,0 +1,20 @@
+published package: openclaw@2026.12.10 (npm dist.unpackedSize=359622546 fileCount=22182)
+probed on: 2026-12-12T03:45Z via npm install --prefix /tmp/proof-217717/pkg --ignore-scripts
+
+barrel chunk: package/dist/store-DPLZv2co.mjs (478B re-export layer)
+import{a as hasReleaseUpdateOwner,c as readUpdateLock,d as switchLink,f as writeTrial,i as createTrialPending,l as resolvePrefix,n as allocateStaging,o as publishStaging,r as collectReleases,s as readTrial,t as acquireUpdateLock,u as retireDeadUpdateLock}from"./store-DTShLeFy.mjs";export{acquireUpdateLock,allocateStaging,collectReleases,createTrialPending,hasReleaseUpdateOwner,publishStaging,readTrial,readUpdateLock,resolvePrefix,retireDeadUpdateLock,switchLink,writeTrial};
+
+impl chunk: package/dist/store-DTShLeFy.mjs (5379B)
+async function allocateStaging({id:e=randomUUID(
+async function publishStaging(e
+
+runtime import (node 24):
+  PUBLISHED_DIST_EXPORTS=12
+  allocateStaging=function arity=0 (multi-line params)
+  publishStaging=function arity=1
+  KEYS=acquireUpdateLock,allocateStaging,collectReleases,createTrialPending,hasReleaseUpdateOwner,publishStaging,readTrial,readUpdateLock,resolvePrefix,retireDeadUpdateLock,switchLink,writeTrial
+
+48 chunks match dist/store-*.mjs; the staging one is store-DPLZv2co.mjs -> store-DTShLeFy.mjs.
+Same store-DPLZv2co.mjs hash appears in 2026.12.9, so the update store module is unchanged across both pre-fix releases.
+
+gotcha: pick the chunk by content (Select-String allocateStaging), not by glob order.
