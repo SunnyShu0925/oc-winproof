@@ -142,15 +142,15 @@ jobs:
         working-directory: ${{ github.workspace }}\checkout
         run: |
           # The arm is selected by candidate_sha, not by patching here:
-          #   fixed   = PR head  c24813ba68c (rebaseStagingLinks active)
-          #   pre-fix = proof/217717-prefix 7e7f6cb (same tree, rebase is a no-op)
+          #   fixed   = PR head  b1db9ca (collect-before-rename active)
+          #   pre-fix = proof/217717-prefix (same tree, rebase is a no-op)
           # Both hops then publish through whichever store the candidate carries.
           "ARM=${{ inputs.arm }}"
           "CANDIDATE_SHA=${{ inputs.candidate_sha }}"
           git -C $env:OPENCLAW_GIT_DIR log -1 --format='CANDIDATE %H %s' ${{ inputs.candidate_sha }}
           $src = git -C $env:OPENCLAW_GIT_DIR show ${{ inputs.candidate_sha }}:src/update/store.ts
           if ($src -match 'PROOF CONTROL ARM') { "candidate store: CONTROL ARM (rebase is a no-op)" }
-          elseif ($src -match 'await rebaseStagingLinks\(releaseRoot') { "candidate store: FIXED (rebase active)" }
+          elseif ($src -match 'await rebaseStagingLinks\(links') { "candidate store: FIXED (collect-before-rename active)" }
           else { "candidate store: NO FIX PRESENT" }
 
       - name: Seal a minimal config (gateway.mode=local)
@@ -380,16 +380,35 @@ jobs:
           $l1 = Test-NativeLoad "T1" $relT1
           $l2 = Test-NativeLoad "T2" $relT2
 
-          # PASS requires the T+2 release (published by the fixed store) to be clean.
-          $ok = ($s2 -match "into_staging=0 ") -and ($s2 -match "missing=0 ") -and ($l2 -eq 0)
+          # PASS requires the T+2 release (published by the fixed store) to be clean,
+          # and its plugin dependency junctions must remain Junctions (not file symlinks)
+          # so that directory traversal through the chain still works on Windows.
+          $chainOk = $true
+          $chainReport = @()
+          $pluginLinks = Get-ChildItem -Path "$relT2\dist\extensions" -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.LinkType -eq "Junction" -and $_.Target -like "*$relT2*" } |
+            Select-Object -First 5
+          foreach ($jl in $pluginLinks) {
+            $lt = $jl.LinkType
+            $chainReport += "CHAIN $($jl.Name) LinkType=$lt Target=$($jl.Target)"
+            if ($lt -ne "Junction") { $chainOk = $false }
+          }
+          if ($pluginLinks.Count -eq 0) {
+            $chainReport += "CHAIN: no in-release junctions found under dist/extensions"
+            $chainOk = $false
+          }
+          $chainReport | ForEach-Object { Write-Host $_ }
+
+          $ok = ($s2 -match "into_staging=0 ") -and ($s2 -match "missing=0 ") -and ($l2 -eq 0) -and $chainOk
           "T1_SUMMARY=$s1"
           "T2_SUMMARY=$s2"
           "T1_NATIVE_LOAD_EXIT=$l1 T2_NATIVE_LOAD_EXIT=$l2"
+          "CHAIN_OK=$chainOk"
           if ($ok) {
-            "RESULT: PASS ($s2 ; T2 load_exit=0 ; T1 $s1)"
+            "RESULT: PASS ($s2 ; T2 load_exit=0 ; chain_ok=$chainOk ; T1 $s1)"
             exit 0
           }
-          "RESULT: FAIL ($s2 ; T2 load_exit=$l2 ; T1 $s1)"
+          "RESULT: FAIL ($s2 ; T2 load_exit=$l2 ; chain_ok=$chainOk ; T1 $s1)"
           exit 1
 
       - name: Upload logs
