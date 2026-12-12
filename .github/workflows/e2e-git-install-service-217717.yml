@@ -34,9 +34,9 @@ on:
         required: true
         default: "SunnyShu0925/openclaw"
       hop2_sha:
-        description: "T+2 target commit (must differ from T+1 to force a 2nd publish)"
+        description: "T+2 target commit (must differ from T+1 and not be a schema downgrade)"
         required: true
-        default: "e61e3383d7f9e8368a270cad9027318ab87470ef"
+        default: "10493c29ae59baf8e50dde9970f593b8759d26e1"
       arm:
         description: "fixed = PR store; pre-fix = control arm with rebaseStagingLinks removed"
         required: true
@@ -420,6 +420,26 @@ jobs:
           if ($root -is [array]) { $root = $root[0] }
           $root = [System.IO.Path]::GetFullPath($root)
           "SERVING_BUILD_T2=$root"
+
+          # A hop refused before staging (database-schema-preflight, for instance) leaves the
+          # serving slot on the T+1 release, which would mislabel every T+2 cell below.
+          $hop2Outcome = "log-missing"
+          try {
+            $h2 = Get-Content "$env:GITHUB_WORKSPACE\hop2-update.log" -Raw | ConvertFrom-Json
+            $hop2Outcome = "$($h2.phase)/$($h2.status)/$($h2.reason)"
+          } catch { $hop2Outcome = "log-unparsable" }
+          "HOP2_OUTCOME=$hop2Outcome"
+          if (Test-Path "$env:GITHUB_WORKSPACE\trial-T1.json") {
+            $t1raw = Get-Content "$env:GITHUB_WORKSPACE\trial-T1.json" -Raw | ConvertFrom-Json
+            $t1Target = $t1raw.target
+            if (-not [System.IO.Path]::IsPathRooted($t1Target)) { $t1Target = Join-Path $prefix $t1Target }
+            $hop1Release = [System.IO.Path]::GetFullPath($t1Target)
+            "HOP1_RELEASE=$hop1Release"
+            if ($hop1Release -eq $root) {
+              Write-Host "::error::T+2 never published a new release (outcome=$hop2Outcome)"
+              exit 1
+            }
+          }
           $pj = Join-Path $root "package.json"
           if (Test-Path $pj) { "SERVING_VERSION_T2=$((Get-Content $pj -Raw | ConvertFrom-Json).version)" }
           git -C $root log -1 --format='SERVING_COMMIT_T2 %H %s' 2>&1
