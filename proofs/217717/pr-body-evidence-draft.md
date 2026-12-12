@@ -72,3 +72,22 @@ RESULT: FAIL (18 checks, exit 1)
      seeded MEMORY.md hash unchanged, and the chain fixture re-run against the
      published dist chunk (store-DPLZv2co.mjs -> store-DTShLeFy.mjs exports
      allocateStaging/publishStaging by name, verified importable). -->
+
+<!-- POST-REBASE PARAMETERS (2026-12-12, supersedes every sha above):
+     PR head      9ff73a8a51d76069318fb4db4bd50efd17e63742  (rebased on main
+                  fad32055be4; staging comments stripped from the new code)
+     control arm  e6cecd0a56b  (proof/217717-prefix = same tree, rebaseStagingLinks
+                  reduced to `return`)
+     baseline     v2026.12.10 = tag 8b0a6344 -> commit 0f68edcaed4, package.json 2026.12.10
+                  (npm latest is 2026.12.10; main's package.json still reads
+                  2026.12.8, so a git-install candidate built from main reports
+                  2026.12.8-<sha>-<ts>. A dev-channel --sha hop pins a commit, not a
+                  version comparison: state this in the body instead of implying a
+                  semver upgrade.)
+     hop2 target  e61e3383d7f9e8368a270cad9027318ab87470ef (unchanged, upstream main commit)
+     runs to cite fixed-two-hop 48931894570 / control 48931897923 / service 48931902583
+     old-head service 48930302630 (bare-rename head b1db9ca): plumbing canary only,
+     do not cite its T+1 numbers in the final body.
+     main is unchanged on src/update/store.ts and src/update/store.test.ts since the
+     old fork point f7346aa4597, so the rebase was content-identical apart from the
+     17 stripped comment lines. -->
