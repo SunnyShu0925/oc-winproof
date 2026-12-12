@@ -290,22 +290,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
+          # analyze-release.mjs walks with lstat and never follows links. PowerShell Test-Path
+          # re-checks against the legacy 260-character limit and misreports deep targets missing.
           $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
           $slot = Join-Path $prefix "openclaw"
           if (-not (Test-Path $slot)) { Write-Host "::error::no serving slot at T+1"; exit 0 }
           $root = (Get-Item $slot -Force).Target
           if ($root -is [array]) { $root = $root[0] }
           $root = [System.IO.Path]::GetFullPath($root)
-          $links = Get-ChildItem $root -Recurse -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.LinkType -eq "Junction" }
-          $intoStaging = @($links | Where-Object { $_.Target -match "\.staging-" }).Count
-          $missing = 0
-          foreach ($l in $links) {
-            $resolved = $l.Target
-            if ($resolved -is [array]) { $resolved = $resolved[0] }
-            if (-not (Test-Path $resolved)) { $missing += 1; "DANGLING_T1 $($l.FullName) -> $resolved" }
-          }
-          "AUDIT_T1 total=$($links.Count) into_staging=$intoStaging missing=$missing"
+          node "$env:GITHUB_WORKSPACE\proofs\217717\analyze-release.mjs" $root 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\audit-T1.log"
+          "AUDIT_T1_EXIT=$LASTEXITCODE"
           exit 0
 
       - name: "Chain fixture on the published build: aa-outer -> zz-inner -> package"
@@ -380,7 +375,7 @@ jobs:
           $hop2Resolved = (git -C $work rev-parse "$hop2Sha^{commit}").Trim()
           if (-not $hop2Resolved) { $hop2Resolved = (git -C $git rev-parse "$hop2Sha^{commit}").Trim() }
           "HOP2_RESOLVED=$hop2Resolved"
-          if ($hop2Resolved -eq ${{ inputs.candidate_sha }}) { Write-Host "::error::T+2 equals T+1, no second publish"; exit 0 }
+          if ($hop2Resolved -eq "${{ inputs.candidate_sha }}") { Write-Host "::error::T+2 equals T+1, no second publish"; exit 0 }
           node $entry update --channel dev --sha $hop2Resolved --yes --json --timeout 2400 2>&1 |
             Tee-Object "$env:GITHUB_WORKSPACE\hop2-update.log"
           $code = $LASTEXITCODE
@@ -432,16 +427,9 @@ jobs:
             ForEach-Object { "RELEASE_T2 $($_.Name)" }
 
           "--- junction audit at T+2 ---"
-          $links = Get-ChildItem $root -Recurse -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.LinkType -eq "Junction" }
-          $intoStaging = @($links | Where-Object { $_.Target -match "\.staging-" }).Count
-          $missing = 0
-          foreach ($l in $links) {
-            $r = $l.Target
-            if ($r -is [array]) { $r = $r[0] }
-            if (-not (Test-Path $r)) { $missing += 1; "DANGLING_T2 $($l.FullName) -> $r" }
-          }
-          "AUDIT_T2 total=$($links.Count) into_staging=$intoStaging missing=$missing"
+          node "$env:GITHUB_WORKSPACE\proofs\217717\analyze-release.mjs" $root 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\audit-T2.log"
+          "AUDIT_T2_EXIT=$LASTEXITCODE"
           foreach ($probe in @("dist\extensions\memory-lancedb\node_modules\@lancedb\lancedb", "node_modules\.pnpm")) {
             $pp = Join-Path $root $probe
             if (Test-Path $pp) { "PROBE_T2 $probe exists=$(Test-Path $pp)" }
@@ -450,8 +438,13 @@ jobs:
           "BINDING_T2_PATH=$binding exists=$(Test-Path $binding)"
           if (Test-Path $binding) {
             "BINDING_T2_ITEMTYPE=$((Get-Item $binding -Force).LinkType)"
-            "BINDING_T2_STAT_OK=$(Test-Path $binding -PathType Leaf)"
           }
+          # Load the plugin package the way the runtime does, through the release junction.
+          $ljs = "try{const m=require(process.argv[1]);console.log('LOADED keys='+Object.keys(m).length)}catch(e){console.log('LOAD_FAILED '+String(e.message).split(String.fromCharCode(10))[0]);process.exit(3)}"
+          $lpkg = Join-Path $root "dist\extensions\memory-lancedb\node_modules\@lancedb\lancedb"
+          $lout = node -e $ljs $lpkg 2>&1
+          $lcode = $LASTEXITCODE
+          "T2_LOAD_EXIT=$lcode :: $($lout | Select-Object -First 1)"
 
           "--- native service definition at T+2 ---"
           $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
@@ -567,6 +560,8 @@ jobs:
             hop2-update*.log
             trial-T1.json
             trial-T2.json
+            audit-T1.log
+            audit-T2.log
             harness-chain-dist.log
             harness-chain-src.log
             status-T2.log
