@@ -28,7 +28,7 @@ on:
       candidate_sha:
         description: "PR head SHA for T -> T+1"
         required: true
-        default: "b1db9ca059687d73d814dad47f5dec46faf5848f"
+        default: "9ff73a8a51d76069318fb4db4bd50efd17e63742"
       candidate_repo:
         description: "Repo hosting the candidate commit"
         required: true

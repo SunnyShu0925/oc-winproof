@@ -21,11 +21,11 @@ on:
       baseline_ref:
         description: "Baseline git ref to start from (latest stable)"
         required: true
-        default: "v2026.12.8"
+        default: "v2026.12.10"
       candidate_sha:
         description: "PR head SHA for hop 1"
         required: true
-        default: "c24813ba68c0508631311bbb44c1051c1721a38c"
+        default: "9ff73a8a51d76069318fb4db4bd50efd17e63742"
       candidate_repo:
         description: "Repo hosting the candidate commit"
         required: true
@@ -142,7 +142,7 @@ jobs:
         working-directory: ${{ github.workspace }}\checkout
         run: |
           # The arm is selected by candidate_sha, not by patching here:
-          #   fixed   = PR head  b1db9ca (collect-before-rename active)
+          #   fixed   = PR head (collect-before-rename active)
           #   pre-fix = proof/217717-prefix (same tree, rebase is a no-op)
           # Both hops then publish through whichever store the candidate carries.
           "ARM=${{ inputs.arm }}"
