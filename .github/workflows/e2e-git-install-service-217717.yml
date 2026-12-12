@@ -301,6 +301,29 @@ jobs:
           node "$env:GITHUB_WORKSPACE\proofs\217717\analyze-release.mjs" $root 2>&1 |
             Tee-Object "$env:GITHUB_WORKSPACE\audit-T1.log"
           "AUDIT_T1_EXIT=$LASTEXITCODE"
+
+          "--- schema at T+1 (same inventory as T+2) ---"
+          $state = Join-Path $env:USERPROFILE ".openclaw"
+          $dbs1 = @()
+          foreach ($pat in @("*.sqlite", "*.sqlite3", "*.db")) {
+            $dbs1 += Get-ChildItem $state -Recurse -Filter $pat -ErrorAction SilentlyContinue
+          }
+          $dbs1 = $dbs1 | Sort-Object FullName -Unique | Select-Object -First 8
+          "DB_COUNT_FOUND_T1=$($dbs1.Count)"
+          foreach ($d in $dbs1) {
+            node -e "
+              const { DatabaseSync } = require('node:sqlite');
+              try {
+                const db = new DatabaseSync(process.argv[1], { readOnly: true });
+                const tables = db.prepare(\"select name from sqlite_master where type='table'\").all().map(r => r.name);
+                let meta = 'no-schema_meta';
+                if (tables.includes('schema_meta')) {
+                  try { meta = JSON.stringify(db.prepare('select * from schema_meta').all()); } catch (e) { meta = 'schema_meta-read-failed'; }
+                }
+                console.log('DB_T1 ' + process.argv[2] + ' tables=' + tables.length + ' ' + meta.slice(0, 200));
+              } catch (e) { console.log('DB_T1 ' + process.argv[2] + ' open-failed ' + e.message); }
+            " $d.FullName $d.Name 2>&1
+          }
           exit 0
 
       - name: "Chain fixture on the published build: aa-outer -> zz-inner -> package"
@@ -498,7 +521,11 @@ jobs:
 
           "--- schema + seeded data ---"
           $state = Join-Path $env:USERPROFILE ".openclaw"
-          $dbs = Get-ChildItem $state -Recurse -Filter "*.db" -ErrorAction SilentlyContinue | Select-Object -First 8
+          $dbs = @()
+          foreach ($pat in @("*.sqlite", "*.sqlite3", "*.db")) {
+            $dbs += Get-ChildItem $state -Recurse -Filter $pat -ErrorAction SilentlyContinue
+          }
+          $dbs = $dbs | Sort-Object FullName -Unique | Select-Object -First 8
           "DB_COUNT_FOUND=$($dbs.Count)"
           foreach ($d in $dbs) {
             $info = node -e "
