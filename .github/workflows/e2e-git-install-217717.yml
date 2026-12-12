@@ -400,11 +400,8 @@ jobs:
           # The trial file describes the LAST attempted hop. If hop 2 is refused before
           # staging (for example by the database-schema preflight), `target` is still hop 1's
           # release and every T+2 cell would silently describe the wrong tree. Fail here.
-          $hop2Outcome = "log-missing"
-          try {
-            $h2 = Get-Content "$env:GITHUB_WORKSPACE\hop2-update.log" -Raw | ConvertFrom-Json
-            $hop2Outcome = "$($h2.phase)/$($h2.status)/$($h2.reason)"
-          } catch { $hop2Outcome = "log-unparsable" }
+          $hop2Outcome = node "$env:GITHUB_WORKSPACE\proofs\217717\read-update-report.mjs" `
+            "$env:GITHUB_WORKSPACE\hop2-update.log" 2>&1
           "HOP2_OUTCOME=$hop2Outcome"
           $hop1TrialPath = "$env:GITHUB_WORKSPACE\hop1-trial.json"
           if (Test-Path $hop1TrialPath) {
