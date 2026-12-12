@@ -53,6 +53,11 @@ jobs:
           path: openclaw
           fetch-depth: 1
 
+      - name: Set up Node 24.22.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+
       - name: Record baseline and head identity
         working-directory: openclaw
         run: |
@@ -71,6 +76,8 @@ jobs:
         working-directory: openclaw
         run: |
           set -euo pipefail
+          command -v node
+          node -e 'const [maj,min]=process.versions.node.split(".").map(Number); if (maj<24 || (maj===24 && min<16)) { throw new Error(`node ${process.versions.node} does not satisfy the repo engines gate`); }'
           corepack enable
           corepack prepare "$(node -p "require('./package.json').packageManager.split('+')[0]")" --activate
           pnpm -v
