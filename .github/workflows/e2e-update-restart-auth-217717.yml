@@ -1,0 +1,149 @@
+name: E2E update-restart-auth lane from latest stable (PR 217760 issue 217717)
+
+# ClawSweeper item for PR #217760 / issue #217717: redacted latest-stable upgrade
+# evidence on the PR head from `pnpm test:docker:update-restart-auth`.
+#
+# This runs the repository's own lane unchanged, from the PR head checkout:
+#   OPENCLAW_UPGRADE_SURVIVOR_UPDATE_RESTART_MODE=auto-auth
+#   OPENCLAW_UPGRADE_SURVIVOR_PUBLISHED_BASELINE=1
+#   OPENCLAW_UPGRADE_SURVIVOR_BASELINE_SPEC=openclaw@<published stable>
+# Inside the container the lane installs the published baseline, seeds config and
+# state, packs this checkout into openclaw-current.tgz, runs
+# `openclaw update --tag /tmp/openclaw-current.tgz --yes --json` through the
+# auto-auth restart route, then asserts config/state survival.
+#
+# The head's `src/update/run.ts` reaches allocateStaging for a package target too,
+# so this lane executes the changed publishStaging on Linux, where pnpm records
+# relative links that the rebase leaves verbatim.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_repo:
+        description: "Repo hosting the PR head"
+        required: true
+        default: "SunnyShu0925/openclaw"
+      candidate_sha:
+        description: "PR head SHA"
+        required: true
+        default: "9ff73a8a51d76069318fb4db4bd50efd17e63742"
+      baseline_spec:
+        description: "Published npm baseline for the upgrade"
+        required: true
+        default: "openclaw@2026.12.10"
+      arm:
+        description: "Label only; the head is what runs"
+        required: true
+        default: "fixed"
+
+permissions:
+  contents: read
+
+jobs:
+  lane:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 165
+
+    steps:
+      - name: Checkout the PR head
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.candidate_repo }}
+          ref: ${{ inputs.candidate_sha }}
+          path: openclaw
+          fetch-depth: 1
+
+      - name: Record baseline and head identity
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          echo "HEAD_SHA=$(git rev-parse HEAD)"
+          echo "BASELINE_SPEC=${{ inputs.baseline_spec }}"
+          echo "NPM_LATEST=$(npm view openclaw version)"
+          echo "BASELINE_VERSION=${BASELINE_SPEC#openclaw@}"
+          echo "BASELINE_RESOLVED=$(npm view "${BASELINE_SPEC}" version)"
+          echo "BASELINE_GITHEAD=$(npm view "${BASELINE_SPEC}" gitHead)"
+          node -v
+          free -m
+
+      - name: Install the toolchain
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare "$(node -p "require('./package.json').packageManager.split('+')[0]")" --activate
+          pnpm -v
+          df -h / "$GITHUB_WORKSPACE" | tail -2
+
+      - name: Install dependencies
+        working-directory: openclaw
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          df -h / "$GITHUB_WORKSPACE" | tail -2
+
+      - name: Run the update-restart-auth lane
+        working-directory: openclaw
+        env:
+          OPENCLAW_UPGRADE_SURVIVOR_PUBLISHED_BASELINE: "1"
+          OPENCLAW_UPGRADE_SURVIVOR_BASELINE_SPEC: ${{ inputs.baseline_spec }}
+          OPENCLAW_UPGRADE_SURVIVOR_UPDATE_RESTART_MODE: auto-auth
+          OPENCLAW_UPGRADE_SURVIVOR_DOCKER_RUN_TIMEOUT: 2400s
+          OPENCLAW_UPGRADE_SURVIVOR_COMMAND_TIMEOUT: 1500s
+          OPENCLAW_DOCKER_E2E_RUN_TIMEOUT: 4200s
+          OPENCLAW_DOCKER_E2E_MEMORY: 10g
+        run: |
+          set -euo pipefail
+          bash scripts/e2e/upgrade-survivor-docker.sh 2>&1 | tee "$GITHUB_WORKSPACE/lane.log"
+
+      - name: Collect lane receipts
+        if: always()
+        working-directory: openclaw
+        run: |
+          set -uo pipefail
+          art_root=".artifacts/upgrade-survivor"
+          mkdir -p "$GITHUB_WORKSPACE/receipts"
+          if [ -d "$art_root" ]; then
+            cp -a "$art_root"/. "$GITHUB_WORKSPACE/receipts/" || true
+          fi
+          cp "$GITHUB_WORKSPACE/lane.log" "$GITHUB_WORKSPACE/receipts/lane.log" 2>/dev/null || true
+          ls -la "$GITHUB_WORKSPACE/receipts" | head -40
+
+      - name: Redact receipts
+        if: always()
+        run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE/receipts"
+          for f in $(find . -type f \( -name '*.log' -o -name '*.json' -o -name '*.txt' -o -name '*.err' \)); do
+            sed -i -E 's/(--token[ ="]+)[^"'"'"' ]+/\1<redacted>/g; s/("token"[ :]")[^"<][^"]*/\1<redacted>/g; s/(OPENCLAW_GATEWAY_TOKEN=)[^ ]+/\1<redacted>/g; s/(password[=": ]+)[^ "&]+/\1<redacted>/gi; s#(https?://)[^/@ ]+:[^/@ ]+@#\1<redacted>@#g' "$f" || true
+          done
+          grep -rilE '"token": "[^<]|--token [^<]' . | head -10 || true
+
+      - name: Extract the recorded fields
+        if: always()
+        run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE/receipts"
+          {
+            echo "=== update.json ==="
+            cat update.json 2>/dev/null | head -80
+            echo "=== summary.json ==="
+            cat summary.json 2>/dev/null | head -80
+            echo "=== service install ==="
+            cat baseline-service-install.json 2>/dev/null | head -40
+            echo "=== systemctl shim ==="
+            cat systemctl-shim.log 2>/dev/null | head -40
+            echo "=== state assertions ==="
+            grep -nE "assert-(config|state)|schema|MEMORY.md|survived|PASS|FAIL" lane.log 2>/dev/null | tail -60
+          } | tee "$GITHUB_WORKSPACE/receipts/recorded-fields.txt"
+
+      - name: Upload receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-restart-auth-${{ github.run_id }}
+          path: |
+            receipts
+            lane.log
+          if-no-files-found: warn
+          retention-days: 30
