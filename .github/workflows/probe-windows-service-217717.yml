@@ -1,11 +1,15 @@
 name: Probe Windows native service activation (PR #217760 / issue #217717)
 
-# Feasibility probe for the ClawSweeper "latest-stable upgrade evidence" item:
-#   1. can a hosted Windows runner register AND run the native Scheduled Task that
-#      `openclaw gateway install` publishes (S4U unattended vs InteractiveToken)?
-#   2. does the Gateway reached through that task become ready headless?
-#   3. does a built dist expose the staging API (allocateStaging) for import?
-# Uses the published openclaw@latest package, so it needs no clone, build or secret.
+# Feasibility probe for the ClawSweeper "latest-stable upgrade evidence" item.
+# v1 findings on a hosted Windows runner:
+#   * openclaw@latest == 2026.12.9 (1ffc7c2), runner is admin, session 2
+#   * dist ships a store-*.mjs chunk containing allocateStaging/publishStaging
+#   * `gateway install` REFUSES a non-default state dir / config path:
+#     "service management skipped: non-default state dir or config path"
+#   * install has no --bind / --auth / --yes options
+# v2 therefore uses the canonical account home (no OPENCLAW_STATE_DIR /
+# OPENCLAW_CONFIG_PATH), only real install options, and additionally imports the
+# built store chunk to see whether the staging API is exported.
 
 on:
   workflow_dispatch:
@@ -24,7 +28,6 @@ jobs:
     timeout-minutes: 30
 
     env:
-      OPENCLAW_STATE_DIR: ${{ github.workspace }}\state
       CI: "1"
 
     steps:
@@ -42,6 +45,8 @@ jobs:
           "whoami=$(whoami)"
           "isAdmin=$((New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
           "sessionId=$((Get-Process -Id $PID).SessionId)"
+          "HOME=$env:HOME USERPROFILE=$env:USERPROFILE"
+          "OPENCLAW_HOME=$env:OPENCLAW_HOME OPENCLAW_STATE_DIR=$env:OPENCLAW_STATE_DIR OPENCLAW_CONFIG_PATH=$env:OPENCLAW_CONFIG_PATH"
           npm install --prefix $prefix --no-audit --no-fund "${{ inputs.package_spec }}" 2>&1 |
             Tee-Object "$env:GITHUB_WORKSPACE\npm-install.log"
           "NPM_EXIT=$LASTEXITCODE"
@@ -51,48 +56,48 @@ jobs:
             "PKG_VERSION=$((Get-Content (Join-Path $pkg 'package.json') -Raw | ConvertFrom-Json).version)"
           }
           "ENTRY_EXISTS=$(Test-Path (Join-Path $pkg 'openclaw.mjs'))"
-          "DIST_EXISTS=$(Test-Path (Join-Path $pkg 'dist'))"
-          "DIST_FILE_COUNT=$((Get-ChildItem (Join-Path $pkg 'dist') -Recurse -File -ErrorAction SilentlyContinue).Count)"
+          exit 0
 
-      - name: Inspect built dist for the staging API
+      - name: Import the built store chunk and list its exports
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
           $dist = Join-Path $env:RUNNER_TEMP "oc-probe\node_modules\openclaw\dist"
-          foreach ($sym in @("allocateStaging", "publishStaging", "rebaseStagingLinks")) {
-            $hits = Select-String -Path (Join-Path $dist "*") -Pattern $sym -List -ErrorAction SilentlyContinue
-            "DIST_SYMBOL $sym files=$($hits.Count)"
-            $hits | Select-Object -First 3 | ForEach-Object { "  HIT $($_.Filename)" }
-          }
+          $chunks = Get-ChildItem $dist -Filter "store-*.mjs" -ErrorAction SilentlyContinue
+          "STORE_CHUNKS=$($chunks.Count)"
+          foreach ($c in $chunks) { "STORE_CHUNK=$($c.Name)" }
+          $store = $chunks | Select-Object -First 1
+          if (-not $store) { "NO_STORE_CHUNK"; exit 0 }
+          $js = "const m=await import(process.argv[1]);const k=Object.keys(m);console.log('EXPORTS='+k.length);console.log('HAS_ALLOCATE='+(typeof m.allocateStaging));console.log('HAS_PUBLISH='+(typeof m.publishStaging));console.log('KEYS='+k.join(','));"
+          node --input-type=module -e $js $store.FullName 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\store-import.log"
+          "STORE_IMPORT_EXIT=$LASTEXITCODE"
+          exit 0
 
-      - name: Seal a minimal config
+      - name: Seal a minimal config at the canonical home path
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
-          $cfg = Join-Path $env:OPENCLAW_STATE_DIR "openclaw.json"
-          New-Item -ItemType Directory -Force $env:OPENCLAW_STATE_DIR | Out-Null
-          $doc = @{ gateway = @{ mode = "local"; port = 19999; bind = "loopback" } }
+          $home = $env:USERPROFILE
+          $stateDir = Join-Path $home ".openclaw"
+          New-Item -ItemType Directory -Force $stateDir | Out-Null
+          $cfg = Join-Path $stateDir "openclaw.json"
+          $doc = @{ gateway = @{ mode = "local"; port = 19999 } }
           $doc | ConvertTo-Json -Depth 10 | Set-Content -Path $cfg -Encoding utf8
+          "CONFIG=$cfg"
           Get-Content $cfg -Raw
+          "STATE_DIR_CONTENTS=$((Get-ChildItem $stateDir -Force -ErrorAction SilentlyContinue).Name -join ',')"
+          exit 0
 
-      - name: Show gateway install help
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Continue"
-          $entry = Join-Path $env:RUNNER_TEMP "oc-probe\node_modules\openclaw\openclaw.mjs"
-          node $entry gateway install --help 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\install-help.log"
-          "HELP_EXIT=$LASTEXITCODE"
-
-      - name: Install the native service (try argument shapes until one succeeds)
+      - name: Install the native service (real options only)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
           $entry = Join-Path $env:RUNNER_TEMP "oc-probe\node_modules\openclaw\openclaw.mjs"
           $attempts = @(
-            @("--json"),
-            @("--port", "19999", "--bind", "loopback", "--auth", "token", "--token", "proof-token-217717", "--json"),
-            @("--port", "19999", "--bind", "loopback", "--auth", "token", "--token", "proof-token-217717", "--allow-unconfigured", "--yes", "--json"),
-            @("--yes", "--json")
+            @("--port", "19999", "--token", "proof-token-217717", "--json"),
+            @("--port", "19999", "--token", "proof-token-217717", "--allow-unconfigured", "--json"),
+            @("--port", "19999", "--token", "proof-token-217717", "--force", "--json"),
+            @("--runtime", "node", "--port", "19999", "--token", "proof-token-217717", "--json")
           )
           $installed = $false
           $i = 0
@@ -105,6 +110,7 @@ jobs:
             if ($code -eq 0) { $installed = $true; "INSTALLED_WITH_ATTEMPT=$i"; break }
           }
           "SERVICE_INSTALLED=$installed"
+          exit 0
 
       - name: Inspect the scheduled task definition
         shell: pwsh
@@ -131,8 +137,9 @@ jobs:
               "TASK_LOGON_TYPE=$(@($x.Task.Principals.Principal)[0].LogonType)"
             } catch { "TASK_XML_PARSE_FAILED $($_.Exception.Message)" }
           }
-          "--- schtasks /Query listing ---"
+          "--- schtasks listing ---"
           schtasks /Query /FO LIST 2>&1 | Select-String -Pattern "openclaw" -Context 0,3
+          exit 0
 
       - name: Start through the service and wait for readiness
         shell: pwsh
@@ -142,7 +149,10 @@ jobs:
           node $entry gateway start 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\start.log"
           "START_EXIT=$LASTEXITCODE"
 
-          $deadline = (Get-Date).AddSeconds(240)
+          $hasTask = [bool](Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" })
+          "HAS_TASK=$hasTask"
+          $waitSec = if ($hasTask) { 240 } else { 30 }
+          $deadline = (Get-Date).AddSeconds($waitSec)
           $healthy = $false
           while ((Get-Date) -lt $deadline) {
             try {
@@ -167,8 +177,9 @@ jobs:
           "--- node processes ---"
           Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
             ForEach-Object { "PROC pid=$($_.ProcessId) session=$($_.SessionId) cmd=$($_.CommandLine)" }
-          "--- service status via CLI ---"
+          "--- gateway status ---"
           node $entry gateway status 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\status.log"
+          exit 0
 
       - name: Manual schtasks trigger probe
         shell: pwsh
@@ -181,13 +192,12 @@ jobs:
           "RUN_EXIT=$LASTEXITCODE"
           Start-Sleep -Seconds 10
           "TASK_STATE_AFTER_RUN=$((Get-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue).State)"
+          exit 0
 
       - name: Probe summary
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
-          $logDir = $env:GITHUB_WORKSPACE
-          $installed = (Test-Path "$logDir\install-1.log") -or (Test-Path "$logDir\install-2.log") -or (Test-Path "$logDir\install-3.log") -or (Test-Path "$logDir\install-4.log")
           $task = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
           $logon = ""
           if ($task) {
@@ -196,17 +206,17 @@ jobs:
               $logon = @($x.Task.Principals.Principal)[0].LogonType
             } catch {}
           }
-          "PROBE_SUMMARY service_install_attempted=$installed task_present=$([bool]$task) logon_type=$logon task_state=$(if ($task) { $task.State } else { 'none' })"
+          "PROBE_SUMMARY task_present=$([bool]$task) logon_type=$logon task_state=$(if ($task) { $task.State } else { 'none' })"
           exit 0
 
       - name: Upload probe logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: probe-windows-service-217717
+          name: probe-windows-service-217717-v2
           path: |
             npm-install.log
-            install-help.log
+            store-import.log
             install-*.log
             start.log
             status.log
