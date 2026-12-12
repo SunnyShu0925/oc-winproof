@@ -57,8 +57,9 @@ jobs:
         working-directory: openclaw
         run: |
           set -euo pipefail
+          BASELINE_SPEC="${{ inputs.baseline_spec }}"
           echo "HEAD_SHA=$(git rev-parse HEAD)"
-          echo "BASELINE_SPEC=${{ inputs.baseline_spec }}"
+          echo "BASELINE_SPEC=${BASELINE_SPEC}"
           echo "NPM_LATEST=$(npm view openclaw version)"
           echo "BASELINE_VERSION=${BASELINE_SPEC#openclaw@}"
           echo "BASELINE_RESOLVED=$(npm view "${BASELINE_SPEC}" version)"
@@ -126,16 +127,16 @@ jobs:
           cd "$GITHUB_WORKSPACE/receipts"
           {
             echo "=== update.json ==="
-            cat update.json 2>/dev/null | head -80
+            cat update.json 2>/dev/null | head -80 || true
             echo "=== summary.json ==="
-            cat summary.json 2>/dev/null | head -80
+            cat summary.json 2>/dev/null | head -80 || true
             echo "=== service install ==="
-            cat baseline-service-install.json 2>/dev/null | head -40
+            cat baseline-service-install.json 2>/dev/null | head -40 || true
             echo "=== systemctl shim ==="
-            cat systemctl-shim.log 2>/dev/null | head -40
+            cat systemctl-shim.log 2>/dev/null | head -40 || true
             echo "=== state assertions ==="
-            grep -nE "assert-(config|state)|schema|MEMORY.md|survived|PASS|FAIL" lane.log 2>/dev/null | tail -60
-          } | tee "$GITHUB_WORKSPACE/receipts/recorded-fields.txt"
+            grep -nE "assert-(config|state)|schema|MEMORY.md|survived|PASS|FAIL" lane.log 2>/dev/null | tail -60 || true
+          } | tee "$GITHUB_WORKSPACE/receipts/recorded-fields.txt" || true
 
       - name: Upload receipts
         if: always()
