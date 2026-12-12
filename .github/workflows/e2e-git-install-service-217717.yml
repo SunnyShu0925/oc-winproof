@@ -205,6 +205,36 @@ jobs:
           "SERVING_T=$ok"
           Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
             ForEach-Object { "PROC_T pid=$($_.ProcessId) session=$($_.SessionId)" }
+          "--- schema + seeded databases at T ---"
+          node "$env:GITHUB_WORKSPACE\proofs\217717\db-inventory.mjs" (Join-Path $env:USERPROFILE ".openclaw") T 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\db-T.log"
+          exit 0
+
+      - name: "Chain fixture on the published baseline build (red on base)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          # Same fixture on the shipped baseline chunk: the requested aa-outer -> zz-inner
+          # -> package chain has to be red here and green on the candidate release later.
+          $dist = Join-Path "$env:GITHUB_WORKSPACE\checkout" "dist"
+          $chunks = Get-ChildItem $dist -Filter "store-*.mjs" -ErrorAction SilentlyContinue |
+            Where-Object { (Select-String -Path $_.FullName -Pattern "allocateStaging" -Quiet) -and
+                           (Select-String -Path $_.FullName -Pattern "publishStaging" -Quiet) }
+          "CHAIN_BASELINE_CHUNKS=$($chunks.Count)"
+          $chunk = $chunks | Where-Object { (Get-Content $_.FullName -Raw) -match "export\{" } | Select-Object -First 1
+          if (-not $chunk) { $chunk = $chunks | Select-Object -First 1 }
+          if (-not $chunk) { "CHAIN_BASELINE_NO_CHUNK"; exit 0 }
+          "CHAIN_BASELINE_CHUNK=$($chunk.Name) size=$($chunk.Length)"
+          node "$env:GITHUB_WORKSPACE\proofs\217717\harness.mts" $chunk.FullName 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\harness-chain-baseline.log"
+          "CHAIN_BASELINE_EXIT=$LASTEXITCODE"
+          if (Test-Path "$env:GITHUB_WORKSPACE\harness-chain-baseline.log") {
+            if ((Get-Content "$env:GITHUB_WORKSPACE\harness-chain-baseline.log" -Raw) -match "RESULT: PASS") {
+              "CHAIN_BASELINE_RESULT=PASS"
+            } else {
+              "CHAIN_BASELINE_RESULT=FAIL"
+            }
+          } else { "CHAIN_BASELINE_RESULT=MISSING" }
           exit 0
 
       - name: "T -> T+1: shipped update restart handoff to PR head"
@@ -302,28 +332,10 @@ jobs:
             Tee-Object "$env:GITHUB_WORKSPACE\audit-T1.log"
           "AUDIT_T1_EXIT=$LASTEXITCODE"
 
-          "--- schema at T+1 (same inventory as T+2) ---"
+          "--- schema at T+1 (same inventory as T and T+2) ---"
           $state = Join-Path $env:USERPROFILE ".openclaw"
-          $dbs1 = @()
-          foreach ($pat in @("*.sqlite", "*.sqlite3", "*.db")) {
-            $dbs1 += Get-ChildItem $state -Recurse -Filter $pat -ErrorAction SilentlyContinue
-          }
-          $dbs1 = $dbs1 | Sort-Object FullName -Unique | Select-Object -First 8
-          "DB_COUNT_FOUND_T1=$($dbs1.Count)"
-          foreach ($d in $dbs1) {
-            node -e "
-              const { DatabaseSync } = require('node:sqlite');
-              try {
-                const db = new DatabaseSync(process.argv[1], { readOnly: true });
-                const tables = db.prepare(\"select name from sqlite_master where type='table'\").all().map(r => r.name);
-                let meta = 'no-schema_meta';
-                if (tables.includes('schema_meta')) {
-                  try { meta = JSON.stringify(db.prepare('select * from schema_meta').all()); } catch (e) { meta = 'schema_meta-read-failed'; }
-                }
-                console.log('DB_T1 ' + process.argv[2] + ' tables=' + tables.length + ' ' + meta.slice(0, 200));
-              } catch (e) { console.log('DB_T1 ' + process.argv[2] + ' open-failed ' + e.message); }
-            " $d.FullName $d.Name 2>&1
-          }
+          node "$env:GITHUB_WORKSPACE\proofs\217717\db-inventory.mjs" $state T1 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\db-T1.log"
           exit 0
 
       - name: "Chain fixture on the published build: aa-outer -> zz-inner -> package"
@@ -521,27 +533,8 @@ jobs:
 
           "--- schema + seeded data ---"
           $state = Join-Path $env:USERPROFILE ".openclaw"
-          $dbs = @()
-          foreach ($pat in @("*.sqlite", "*.sqlite3", "*.db")) {
-            $dbs += Get-ChildItem $state -Recurse -Filter $pat -ErrorAction SilentlyContinue
-          }
-          $dbs = $dbs | Sort-Object FullName -Unique | Select-Object -First 8
-          "DB_COUNT_FOUND=$($dbs.Count)"
-          foreach ($d in $dbs) {
-            $info = node -e "
-              const { DatabaseSync } = require('node:sqlite');
-              try {
-                const db = new DatabaseSync(process.argv[1], { readOnly: true });
-                const tables = db.prepare(\"select name from sqlite_master where type='table'\").all().map(r => r.name);
-                let meta = 'no-schema_meta';
-                if (tables.includes('schema_meta')) {
-                  try { meta = JSON.stringify(db.prepare('select * from schema_meta').all()); } catch (e) { meta = 'schema_meta-read-failed'; }
-                }
-                console.log('DB ' + process.argv[2] + ' tables=' + tables.length + ' ' + meta.slice(0, 200));
-              } catch (e) { console.log('DB ' + process.argv[2] + ' open-failed ' + e.message); }
-            " $d.FullName $d.Name 2>&1
-            $info
-          }
+          node "$env:GITHUB_WORKSPACE\proofs\217717\db-inventory.mjs" $state T2 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\db-T2.log"
           $seed = Join-Path $state "MEMORY.md"
           if (Test-Path $seed) {
             "SEEDED_DATA_T2 sha256=$((Get-FileHash $seed -Algorithm SHA256).Hash) content=$(Get-Content $seed -Raw)"
@@ -581,6 +574,19 @@ jobs:
           "SERVING_BUILD $root"
           "TRIAL_OUTCOMES T1=$trial1"
           "TRIAL_OUTCOMES T2=$trial2"
+          foreach ($cell in @("T", "T1", "T2")) {
+            $p = Join-Path $env:GITHUB_WORKSPACE "db-$cell.log"
+            if (-not (Test-Path $p)) { "SCHEMA_$cell=MISSING"; continue }
+            $content = Get-Content $p
+            $head = ($content | Select-String -Pattern "^DB_INVENTORY " | Select-Object -First 1)
+            if ($head) { "SCHEMA_$cell $($head.Line)" }
+            $agent = ($content | Select-String -Pattern "openclaw-agent" | Select-Object -First 1)
+            if ($agent) { "SCHEMA_$cell $($agent.Line)" }
+            $rows = ($content | Select-String -Pattern "openclaw-agent.sqlite TABLES" | Select-Object -First 1)
+            if ($rows) { "SCHEMA_${cell}_TABLES $($rows.Line)" }
+            $seed = ($content | Select-String -Pattern "SEEDED " | Select-Object -First 1)
+            if ($seed) { "SCHEMA_${cell}_SEEDED $($seed.Line)" }
+          }
           "SEEDED_DATA $((Get-Content (Join-Path $env:USERPROFILE '.openclaw\MEMORY.md') -Raw -ErrorAction SilentlyContinue))"
           "VERDICT_END"
           exit 0
@@ -609,8 +615,12 @@ jobs:
             trial-T2.json
             audit-T1.log
             audit-T2.log
+            db-T.log
+            db-T1.log
+            db-T2.log
             harness-chain-dist.log
             harness-chain-src.log
+            harness-chain-baseline.log
             status-T2.log
           retention-days: 14
           if-no-files-found: ignore
