@@ -1,0 +1,574 @@
+name: E2E git-install two-hop proof with native Windows service (PR 217760 issue 217717)
+
+# ClawSweeper item 2 for PR #217760 / issue #217717: latest-stable upgrade evidence
+# recorded across T -> T+1 -> T+2 with Windows Scheduled Task activation.
+#
+# T   = published stable tag checkout (latest stable at run time)
+# T+1 = PR head            via the shipped `openclaw update` restart handoff
+# T+2 = next pinned commit via the serving candidate build, same route
+#
+# Activation is the native service, not a foreground process: `gateway install`
+# publishes a Scheduled Task, `gateway start` runs it, and the trial commits under
+# that service. Feasibility was proven by probe run 48926150121 on windows-latest:
+#   install attempt 1 EXIT=0, task "OpenClaw Gateway" LogonType=S4U state=Running,
+#   gateway children in session 0, /healthz 200 live, /readyz 200 coreReady=true.
+# Because service management refuses a non-default state dir, this workflow runs on
+# the canonical account home (%USERPROFILE%\.openclaw) instead of a workspace state dir.
+#
+# Recorded fields: tested commits, published baseline, route, native service
+# definition, serving build, trial outcomes, schema, seeded data.
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "Published stable tag to start from"
+        required: true
+        default: "v2026.12.10"
+      candidate_sha:
+        description: "PR head SHA for T -> T+1"
+        required: true
+        default: "b1db9ca059687d73d814dad47f5dec46faf5848f"
+      candidate_repo:
+        description: "Repo hosting the candidate commit"
+        required: true
+        default: "SunnyShu0925/openclaw"
+      hop2_sha:
+        description: "T+2 target commit (must differ from T+1 to force a 2nd publish)"
+        required: true
+        default: "e61e3383d7f9e8368a270cad9027318ab87470ef"
+      arm:
+        description: "fixed = PR store; pre-fix = control arm with rebaseStagingLinks removed"
+        required: true
+        default: "fixed"
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 170
+
+    env:
+      OPENCLAW_GIT_DIR: ${{ github.workspace }}\checkout
+      CI: "1"
+
+    steps:
+      - name: Checkout proof harness
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm + report tool versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          corepack enable | Out-Null
+          npm install -g pnpm@latest-10 | Out-Null
+          "NODE=$(node --version)"
+          "PNPM=$(pnpm --version)"
+          "GIT=$(git --version)"
+          "OS=$((Get-CimInstance Win32_OperatingSystem).Caption)"
+          "USER=$env:USERPROFILE"
+
+      - name: Published baseline facts (npm dist-tag vs git tag)
+        id: baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          "NPM_LATEST=$(npm view openclaw version)"
+          "BASELINE_REF=${{ inputs.baseline_ref }}"
+          git ls-remote --tags https://github.com/openclaw/openclaw.git |
+            Select-String -Pattern "v2026\.12\.(8|9|10)$" | ForEach-Object { "STABLE_TAG $_".Trim() }
+
+      - name: Verify real NTFS junction support
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $p = Join-Path $env:RUNNER_TEMP "jprobe"
+          New-Item -ItemType Directory -Force "$p\target" | Out-Null
+          New-Item -ItemType File -Force "$p\target\binding.node" | Out-Null
+          cmd /c mklink /J "$p\link" "$p\target" | Out-Null
+          "JUNCTION_LINKTYPE=$((Get-Item "$p\link" -Force).LinkType)"
+          "JUNCTION_TARGET=$((Get-Item "$p\link" -Force).Target)"
+          "isAdmin=$((New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          "sessionId=$((Get-Process -Id $PID).SessionId)"
+
+      - name: Clone baseline (published stable) + fetch candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          git clone --depth 1 --branch "${{ inputs.baseline_ref }}" `
+            https://github.com/openclaw/openclaw.git $env:OPENCLAW_GIT_DIR 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\clone.log"
+          "CLONE_EXIT=$LASTEXITCODE"
+          git -C $env:OPENCLAW_GIT_DIR log -1 --format='BASELINE %H %s'
+          git -C $env:OPENCLAW_GIT_DIR config --replace-all remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+          git -C $env:OPENCLAW_GIT_DIR fetch --depth 1 origin "+refs/heads/main:refs/remotes/origin/main" 2>&1 |
+            Out-Null
+          git -C $env:OPENCLAW_GIT_DIR remote add fork https://github.com/${{ inputs.candidate_repo }}.git
+          git -C $env:OPENCLAW_GIT_DIR fetch --depth 50 fork ${{ inputs.candidate_sha }} 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\fetch-candidate.log"
+          "FETCH_CANDIDATE_EXIT=$LASTEXITCODE"
+          $cand = (git -C $env:OPENCLAW_GIT_DIR rev-parse "${{ inputs.candidate_sha }}^{commit}").Trim()
+          "CANDIDATE_RESOLVED=$cand"
+          git -C $env:OPENCLAW_GIT_DIR log -1 --format='CANDIDATE %H %s' $cand
+          exit 0
+
+      - name: Install baseline deps + build CLI
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          pnpm install --frozen-lockfile 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\baseline-install.log" | Select-Object -Last 5
+          "PNPM_INSTALL_EXIT=$LASTEXITCODE"
+          pnpm build 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\baseline-build.log" | Select-Object -Last 5
+          "PNPM_BUILD_EXIT=$LASTEXITCODE"
+          "ENTRY_EXISTS=$(Test-Path "${{ github.workspace }}\checkout\openclaw.mjs")"
+
+      - name: Arm identity + tested commits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $git = $env:OPENCLAW_GIT_DIR
+          git -C $git log -1 --format='TESTED_T %H %s'
+          git -C $git log -1 --format='TESTED_T1 %H %s' ${{ inputs.candidate_sha }}
+          $src = git -C $git show "${{ inputs.candidate_sha }}:src/update/store.ts"
+          if ($src -match 'PROOF CONTROL ARM') { "ARM=CONTROL (rebaseStagingLinks is a no-op)" }
+          elseif ($src -match 'await rebaseStagingLinks\(links') { "ARM=FIXED (collect-before-rename active)" }
+          else { "ARM=UNKNOWN" }
+          "REQUESTED_ARM=${{ inputs.arm }}"
+          exit 0
+
+      - name: Seal config + seed data at T (canonical account home)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $state = Join-Path $env:USERPROFILE ".openclaw"
+          New-Item -ItemType Directory -Force $state | Out-Null
+          $cfg = Join-Path $state "openclaw.json"
+          $doc = @{ gateway = @{ mode = "local"; port = 19999 } }
+          $doc | ConvertTo-Json -Depth 10 | Set-Content -Path $cfg -Encoding utf8
+          "CONFIG=$cfg"
+          Get-Content $cfg -Raw
+          $seed = Join-Path $state "MEMORY.md"
+          "seed-marker-T-217717" | Set-Content -Path $seed -Encoding utf8NoBOM
+          "SEED_FILE=$seed sha256=$((Get-FileHash $seed -Algorithm SHA256).Hash)"
+          "STATE_CONTENTS_T=$((Get-ChildItem $state -Force -ErrorAction SilentlyContinue).Name -join ',')"
+
+      - name: Register the native service at T and export its definition
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          node openclaw.mjs gateway install --port 19999 --token proof-token-217717 --json 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\service-install-T.log"
+          "SERVICE_INSTALL_EXIT=$LASTEXITCODE"
+          $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
+          "TASK_PRESENT_T=$([bool]$t)"
+          if ($t) {
+            $xml = Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath
+            Set-Content -Path "$env:GITHUB_WORKSPACE\service-definition-T.xml" -Value $xml
+            [xml]$x = $xml
+            $p = @($x.Task.Principals.Principal)[0]
+            "TASK_T name=$($t.TaskName) logon=$($p.LogonType) runLevel=$($p.RunLevel) user=$($p.UserId)"
+            foreach ($tr in @($x.Task.Triggers.ChildNodes)) { if ($tr -and $tr.Name) { "TRIGGER_T $($tr.Name) enabled=$($tr.Enabled)" } }
+            foreach ($a in @($x.Task.Actions.Exec)) { "ACTION_T command=$($a.Command) args=$($a.Arguments) wd=$($a.WorkingDirectory)" }
+          }
+          $cmd = Join-Path $env:USERPROFILE ".openclaw\gateway.cmd"
+          "GATEWAY_CMD_T=$cmd exists=$(Test-Path $cmd)"
+          if (Test-Path $cmd) { Get-Content $cmd -Raw | Tee-Object "$env:GITHUB_WORKSPACE\gateway-cmd-T.txt" }
+          exit 0
+
+      - name: Start the service at T and confirm it serves headless
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          node openclaw.mjs gateway start 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\service-start-T.log"
+          "SERVICE_START_EXIT=$LASTEXITCODE"
+          $ok = $false
+          $deadline = (Get-Date).AddSeconds(180)
+          while ((Get-Date) -lt $deadline) {
+            try {
+              $r = Invoke-WebRequest -Uri "http://127.0.0.1:19999/healthz" -UseBasicParsing -TimeoutSec 5
+              "HEALTHZ_T=$($r.StatusCode) $($r.Content)"
+              $ok = $true; break
+            } catch { Start-Sleep -Seconds 5 }
+          }
+          "SERVING_T=$ok"
+          Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            ForEach-Object { "PROC_T pid=$($_.ProcessId) session=$($_.SessionId)" }
+          exit 0
+
+      - name: "T -> T+1: shipped update restart handoff to PR head"
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\checkout
+        run: |
+          $ErrorActionPreference = "Continue"
+          # A running Gateway plus restart admission routes through requestGatewayUpdate,
+          # i.e. the update-restart-auth shape, instead of a local prepare.
+          node openclaw.mjs update --channel dev --sha ${{ inputs.candidate_sha }} --yes --json --timeout 2400 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\hop1-update.log"
+          $code = $LASTEXITCODE
+          "HOP1_RESTART_ROUTE_EXIT=$code"
+          if ($code -ne 0) {
+            "ROUTE_FALLBACK=no-restart + service restart"
+            node openclaw.mjs update --channel dev --sha ${{ inputs.candidate_sha }} --yes --no-restart --json --timeout 2400 2>&1 |
+              Tee-Object "$env:GITHUB_WORKSPACE\hop1-update-norestart.log"
+            "HOP1_NORESTART_EXIT=$LASTEXITCODE"
+            $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
+            if ($t) {
+              schtasks /End /TN $t.TaskName 2>&1
+              Start-Sleep -Seconds 5
+              schtasks /Run /TN $t.TaskName 2>&1
+              "SERVICE_RETRIGGER_EXIT=$LASTEXITCODE"
+            }
+          } else { "ROUTE_USED=update-restart-handoff" }
+          exit 0
+
+      - name: Wait for the T+1 trial to commit under the service
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
+          $trial = Join-Path $prefix "releases\.trial"
+          $settled = $false
+          $deadline = (Get-Date).AddSeconds(420)
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $trial) {
+              $raw = Get-Content $trial -Raw
+              "TRIAL_T1 $raw"
+              if ($raw -match '"phase"\s*:\s*"committed"') { $settled = $true; break }
+              if ($raw -match '"phase"\s*:\s*"rolled-back"') { "TRIAL_T1 ROLLED BACK"; break }
+            } else { "(no trial file yet)" }
+            Start-Sleep -Seconds 5
+          }
+          "SETTLED_T1=$settled"
+          if (Test-Path $trial) { Copy-Item $trial "$env:GITHUB_WORKSPACE\trial-T1.json" -Force }
+          "--- serving slot ---"
+          $slot = Join-Path $prefix "openclaw"
+          if (Test-Path $slot) {
+            $tgt = (Get-Item $slot -Force).Target
+            if ($tgt -is [array]) { $tgt = $tgt[0] }
+            "SERVING_BUILD_T1=$([System.IO.Path]::GetFullPath($tgt))"
+            $pj = Join-Path ([System.IO.Path]::GetFullPath($tgt)) "package.json"
+            if (Test-Path $pj) { "SERVING_VERSION_T1=$((Get-Content $pj -Raw | ConvertFrom-Json).version)" }
+          }
+          "--- release inventory ---"
+          Get-ChildItem (Join-Path $prefix "releases") -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { "RELEASE_T1 $($_.Name)" }
+          "--- native service definition at T+1 ---"
+          $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
+          if ($t) {
+            "TASK_STATE_T1=$($t.State)"
+            $xml = Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath
+            Set-Content -Path "$env:GITHUB_WORKSPACE\service-definition-T1.xml" -Value $xml
+            [xml]$x = $xml
+            $p = @($x.Task.Principals.Principal)[0]
+            "TASK_T1 logon=$($p.LogonType) runLevel=$($p.RunLevel)"
+            foreach ($a in @($x.Task.Actions.Exec)) { "ACTION_T1 command=$($a.Command) args=$($a.Arguments) wd=$($a.WorkingDirectory)" }
+          }
+          $cmd = Join-Path $env:USERPROFILE ".openclaw\gateway.cmd"
+          if (Test-Path $cmd) { Get-Content $cmd -Raw | Tee-Object "$env:GITHUB_WORKSPACE\gateway-cmd-T1.txt" }
+          "--- headless serving at T+1 ---"
+          try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:19999/healthz" -UseBasicParsing -TimeoutSec 10
+            "HEALTHZ_T1=$($r.StatusCode) $($r.Content)"
+          } catch { "HEALTHZ_T1_FAILED=$($_.Exception.Message)" }
+          Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            ForEach-Object { "PROC_T1 pid=$($_.ProcessId) session=$($_.SessionId)" }
+          exit 0
+
+      - name: Junction audit at T+1 (old store release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
+          $slot = Join-Path $prefix "openclaw"
+          if (-not (Test-Path $slot)) { Write-Host "::error::no serving slot at T+1"; exit 0 }
+          $root = (Get-Item $slot -Force).Target
+          if ($root -is [array]) { $root = $root[0] }
+          $root = [System.IO.Path]::GetFullPath($root)
+          $links = Get-ChildItem $root -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.LinkType -eq "Junction" }
+          $intoStaging = @($links | Where-Object { $_.Target -match "\.staging-" }).Count
+          $missing = 0
+          foreach ($l in $links) {
+            $resolved = $l.Target
+            if ($resolved -is [array]) { $resolved = $resolved[0] }
+            if (-not (Test-Path $resolved)) { $missing += 1; "DANGLING_T1 $($l.FullName) -> $resolved" }
+          }
+          "AUDIT_T1 total=$($links.Count) into_staging=$intoStaging missing=$missing"
+          exit 0
+
+      - name: "Chain fixture on the published build: aa-outer -> zz-inner -> package"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
+          $slot = Join-Path $prefix "openclaw"
+          if (-not (Test-Path $slot)) { Write-Host "::error::no serving slot"; exit 0 }
+          $root = (Get-Item $slot -Force).Target
+          if ($root -is [array]) { $root = $root[0] }
+          $root = [System.IO.Path]::GetFullPath($root)
+          "CHAIN_SERVING=$root"
+
+          # Pick the built chunk that actually exports the staging API. dist has 48 chunks
+          # matching store-*.mjs, so glob order is not a selector.
+          $dist = Join-Path $root "dist"
+          $chunks = Get-ChildItem $dist -Filter "store-*.mjs" -ErrorAction SilentlyContinue |
+            Where-Object { (Select-String -Path $_.FullName -Pattern "allocateStaging" -Quiet) -and
+                           (Select-String -Path $_.FullName -Pattern "publishStaging" -Quiet) }
+          "CHAIN_STORE_CHUNKS=$($chunks.Count)"
+          $chunk = $chunks | Where-Object { (Get-Content $_.FullName -Raw) -match "export\{" } | Select-Object -First 1
+          if (-not $chunk) { $chunk = $chunks | Select-Object -First 1 }
+          if (-not $chunk) { "CHAIN_NO_CHUNK"; exit 0 }
+          "CHAIN_CHUNK=$($chunk.Name) size=$($chunk.Length)"
+
+          # Node 24 strips the erasable types in harness.mts, so this runs the published
+          # artifact directly: no source tree, no tsx, no build step.
+          $log = "$env:GITHUB_WORKSPACE\harness-chain-dist.log"
+          node "$env:GITHUB_WORKSPACE\proofs\217717\harness.mts" $chunk.FullName 2>&1 | Tee-Object $log
+          "CHAIN_DIST_EXIT=$LASTEXITCODE"
+          if (Test-Path $log) {
+            if ((Get-Content $log -Raw) -match "RESULT: PASS") { "CHAIN_DIST_RESULT=PASS" } else { "CHAIN_DIST_RESULT=FAIL" }
+          } else { "CHAIN_DIST_RESULT=MISSING" }
+
+          # Source-level replay of the same fixture, kept as the mechanism-level complement.
+          $store = Join-Path $root "src\update\store.ts"
+          if (Test-Path $store) {
+            $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $store))
+            $tsx = Join-Path $repoRoot "node_modules\.bin\tsx.cmd"
+            if (Test-Path $tsx) {
+              $log2 = "$env:GITHUB_WORKSPACE\harness-chain-src.log"
+              & $tsx --tsconfig (Join-Path $repoRoot "tsconfig.json") `
+                "$env:GITHUB_WORKSPACE\proofs\217717\harness.mts" $store 2>&1 | Tee-Object $log2
+              "CHAIN_SRC_EXIT=$LASTEXITCODE"
+              if ((Get-Content $log2 -Raw) -match "RESULT: PASS") { "CHAIN_SRC_RESULT=PASS" } else { "CHAIN_SRC_RESULT=FAIL" }
+            } else { "CHAIN_SRC_RESULT=NO_TSX" }
+          } else { "CHAIN_SRC_RESULT=NO_SRC" }
+          exit 0
+
+      - name: "T+1 -> T+2: shipped update from the serving candidate build"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
+          $servingSlot = Join-Path $prefix "openclaw"
+          $entry = Join-Path $servingSlot "openclaw.mjs"
+          "HOP2_ENTRY=$entry exists=$(Test-Path $entry)"
+          if (-not (Test-Path $entry)) { Write-Host "::error::no serving release to update from"; exit 0 }
+          $hop2Sha = "${{ inputs.hop2_sha }}"
+          $git = $env:OPENCLAW_GIT_DIR
+          $root = (Get-Item $servingSlot -Force).Target
+          if ($root -is [array]) { $root = $root[0] }
+          $work = [System.IO.Path]::GetFullPath($root)
+          # Fetch the T+2 pin into both git dirs: the two-hop baseline flow proved the
+          # checkout fetch is what the serving updater resolves against, and the serving
+          # release may or may not share that object database.
+          git -C $git fetch --depth 1 origin $hop2Sha 2>&1 | Out-Null
+          "CHECKOUT_FETCH_EXIT=$LASTEXITCODE"
+          git -C $work fetch --depth 1 origin $hop2Sha 2>&1 | Out-Null
+          "SERVING_FETCH_EXIT=$LASTEXITCODE"
+          $hop2Resolved = (git -C $work rev-parse "$hop2Sha^{commit}").Trim()
+          if (-not $hop2Resolved) { $hop2Resolved = (git -C $git rev-parse "$hop2Sha^{commit}").Trim() }
+          "HOP2_RESOLVED=$hop2Resolved"
+          if ($hop2Resolved -eq ${{ inputs.candidate_sha }}) { Write-Host "::error::T+2 equals T+1, no second publish"; exit 0 }
+          node $entry update --channel dev --sha $hop2Resolved --yes --json --timeout 2400 2>&1 |
+            Tee-Object "$env:GITHUB_WORKSPACE\hop2-update.log"
+          $code = $LASTEXITCODE
+          "HOP2_RESTART_ROUTE_EXIT=$code"
+          if ($code -ne 0) {
+            "HOP2_ROUTE_FALLBACK=no-restart + service restart"
+            node $entry update --channel dev --sha $hop2Resolved --yes --no-restart --json --timeout 2400 2>&1 |
+              Tee-Object "$env:GITHUB_WORKSPACE\hop2-update-norestart.log"
+            "HOP2_NORESTART_EXIT=$LASTEXITCODE"
+            $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
+            if ($t) {
+              schtasks /End /TN $t.TaskName 2>&1
+              Start-Sleep -Seconds 5
+              schtasks /Run /TN $t.TaskName 2>&1
+              "HOP2_SERVICE_RETRIGGER_EXIT=$LASTEXITCODE"
+            }
+          } else { "HOP2_ROUTE_USED=update-restart-handoff" }
+          exit 0
+
+      - name: Wait for the T+2 trial to commit + final evidence collection
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
+          $trial = Join-Path $prefix "releases\.trial"
+          $settled = $false
+          $deadline = (Get-Date).AddSeconds(420)
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $trial) {
+              $raw = Get-Content $trial -Raw
+              "TRIAL_T2 $raw"
+              if ($raw -match '"phase"\s*:\s*"committed"') { $settled = $true; break }
+              if ($raw -match '"phase"\s*:\s*"rolled-back"') { "TRIAL_T2 ROLLED BACK"; break }
+            } else { "(no trial file yet)" }
+            Start-Sleep -Seconds 5
+          }
+          "SETTLED_T2=$settled"
+          if (Test-Path $trial) { Copy-Item $trial "$env:GITHUB_WORKSPACE\trial-T2.json" -Force }
+
+          $slot = Join-Path $prefix "openclaw"
+          $root = (Get-Item $slot -Force).Target
+          if ($root -is [array]) { $root = $root[0] }
+          $root = [System.IO.Path]::GetFullPath($root)
+          "SERVING_BUILD_T2=$root"
+          $pj = Join-Path $root "package.json"
+          if (Test-Path $pj) { "SERVING_VERSION_T2=$((Get-Content $pj -Raw | ConvertFrom-Json).version)" }
+          git -C $root log -1 --format='SERVING_COMMIT_T2 %H %s' 2>&1
+          Get-ChildItem (Join-Path $prefix "releases") -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { "RELEASE_T2 $($_.Name)" }
+
+          "--- junction audit at T+2 ---"
+          $links = Get-ChildItem $root -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.LinkType -eq "Junction" }
+          $intoStaging = @($links | Where-Object { $_.Target -match "\.staging-" }).Count
+          $missing = 0
+          foreach ($l in $links) {
+            $r = $l.Target
+            if ($r -is [array]) { $r = $r[0] }
+            if (-not (Test-Path $r)) { $missing += 1; "DANGLING_T2 $($l.FullName) -> $r" }
+          }
+          "AUDIT_T2 total=$($links.Count) into_staging=$intoStaging missing=$missing"
+          foreach ($probe in @("dist\extensions\memory-lancedb\node_modules\@lancedb\lancedb", "node_modules\.pnpm")) {
+            $pp = Join-Path $root $probe
+            if (Test-Path $pp) { "PROBE_T2 $probe exists=$(Test-Path $pp)" }
+          }
+          $binding = Join-Path $root "dist\extensions\memory-lancedb\node_modules\@lancedb\lancedb\native\binding.node"
+          "BINDING_T2_PATH=$binding exists=$(Test-Path $binding)"
+          if (Test-Path $binding) {
+            "BINDING_T2_ITEMTYPE=$((Get-Item $binding -Force).LinkType)"
+            "BINDING_T2_STAT_OK=$(Test-Path $binding -PathType Leaf)"
+          }
+
+          "--- native service definition at T+2 ---"
+          $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
+          if ($t) {
+            "TASK_STATE_T2=$($t.State)"
+            $xml = Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath
+            Set-Content -Path "$env:GITHUB_WORKSPACE\service-definition-T2.xml" -Value $xml
+            [xml]$x = $xml
+            $p = @($x.Task.Principals.Principal)[0]
+            "TASK_T2 logon=$($p.LogonType) runLevel=$($p.RunLevel) user=$($p.UserId)"
+            foreach ($tr in @($x.Task.Triggers.ChildNodes)) { if ($tr -and $tr.Name) { "TRIGGER_T2 $($tr.Name) enabled=$($tr.Enabled)" } }
+            foreach ($a in @($x.Task.Actions.Exec)) { "ACTION_T2 command=$($a.Command) args=$($a.Arguments) wd=$($a.WorkingDirectory)" }
+          }
+          $cmd = Join-Path $env:USERPROFILE ".openclaw\gateway.cmd"
+          if (Test-Path $cmd) { Get-Content $cmd -Raw | Tee-Object "$env:GITHUB_WORKSPACE\gateway-cmd-T2.txt" }
+
+          "--- headless serving at T+2 ---"
+          try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:19999/healthz" -UseBasicParsing -TimeoutSec 10
+            "HEALTHZ_T2=$($r.StatusCode) $($r.Content)"
+          } catch { "HEALTHZ_T2_FAILED=$($_.Exception.Message)" }
+          try {
+            $r2 = Invoke-WebRequest -Uri "http://127.0.0.1:19999/readyz" -UseBasicParsing -TimeoutSec 10 `
+              -Headers @{ Authorization = "Bearer proof-token-217717" }
+            "READYZ_T2=$($r2.StatusCode)"
+          } catch { "READYZ_T2_FAILED=$($_.Exception.Message)" }
+          Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            ForEach-Object { "PROC_T2 pid=$($_.ProcessId) session=$($_.SessionId)" }
+          "--- gateway status ---"
+          node (Join-Path $slot "openclaw.mjs") gateway status 2>&1 | Tee-Object "$env:GITHUB_WORKSPACE\status-T2.log"
+
+          "--- schema + seeded data ---"
+          $state = Join-Path $env:USERPROFILE ".openclaw"
+          $dbs = Get-ChildItem $state -Recurse -Filter "*.db" -ErrorAction SilentlyContinue | Select-Object -First 8
+          "DB_COUNT_FOUND=$($dbs.Count)"
+          foreach ($d in $dbs) {
+            $info = node -e "
+              const { DatabaseSync } = require('node:sqlite');
+              try {
+                const db = new DatabaseSync(process.argv[1], { readOnly: true });
+                const tables = db.prepare(\"select name from sqlite_master where type='table'\").all().map(r => r.name);
+                let meta = 'no-schema_meta';
+                if (tables.includes('schema_meta')) {
+                  try { meta = JSON.stringify(db.prepare('select * from schema_meta').all()); } catch (e) { meta = 'schema_meta-read-failed'; }
+                }
+                console.log('DB ' + process.argv[2] + ' tables=' + tables.length + ' ' + meta.slice(0, 200));
+              } catch (e) { console.log('DB ' + process.argv[2] + ' open-failed ' + e.message); }
+            " $d.FullName $d.Name 2>&1
+            $info
+          }
+          $seed = Join-Path $state "MEMORY.md"
+          if (Test-Path $seed) {
+            "SEEDED_DATA_T2 sha256=$((Get-FileHash $seed -Algorithm SHA256).Hash) content=$(Get-Content $seed -Raw)"
+          } else { "SEEDED_DATA_T2=MISSING" }
+          "STATE_CONTENTS_T2=$((Get-ChildItem $state -Force -ErrorAction SilentlyContinue).Name -join ',')"
+          exit 0
+
+      - name: Verdict summary (ClawSweeper item 2 field list)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $prefix = Join-Path $env:USERPROFILE ".openclaw\git-install"
+          $slot = Join-Path $prefix "openclaw"
+          $root = ""
+          if (Test-Path $slot) {
+            $r = (Get-Item $slot -Force).Target
+            if ($r -is [array]) { $r = $r[0] }
+            $root = [System.IO.Path]::GetFullPath($r)
+          }
+          $t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match "openclaw" } | Select-Object -First 1
+          $logon = "none"; $runLevel = ""
+          if ($t) {
+            try {
+              [xml]$x = Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath
+              $p = @($x.Task.Principals.Principal)[0]
+              $logon = $p.LogonType; $runLevel = $p.RunLevel
+            } catch {}
+          }
+          $trial1 = "(missing)"; $trial2 = "(missing)"
+          if (Test-Path "$env:GITHUB_WORKSPACE\trial-T1.json") { $trial1 = (Get-Content "$env:GITHUB_WORKSPACE\trial-T1.json" -Raw) }
+          if (Test-Path "$env:GITHUB_WORKSPACE\trial-T2.json") { $trial2 = (Get-Content "$env:GITHUB_WORKSPACE\trial-T2.json" -Raw) }
+          "VERDICT_BEGIN"
+          "TESTED_COMMITS T=<see TESTED_T> T1=${{ inputs.candidate_sha }} T2=${{ inputs.hop2_sha }}"
+          "PUBLISHED_BASELINE ${{ inputs.baseline_ref }} npm_latest=$(npm view openclaw version)"
+          "ROUTE git-install update through the running native service (restart handoff, no-restart fallback recorded per hop)"
+          "NATIVE_SERVICE_DEFINITION task=$($t.TaskName) logon=$logon runLevel=$runLevel state=$(if ($t) { $t.State } else { 'none' })"
+          "SERVING_BUILD $root"
+          "TRIAL_OUTCOMES T1=$trial1"
+          "TRIAL_OUTCOMES T2=$trial2"
+          "SEEDED_DATA $((Get-Content (Join-Path $env:USERPROFILE '.openclaw\MEMORY.md') -Raw -ErrorAction SilentlyContinue))"
+          "VERDICT_END"
+          exit 0
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-git-install-service-217717-${{ inputs.arm }}
+          path: |
+            clone.log
+            fetch-candidate.log
+            baseline-install.log
+            baseline-build.log
+            service-install-T.log
+            service-start-T.log
+            service-definition-T.xml
+            service-definition-T1.xml
+            service-definition-T2.xml
+            gateway-cmd-T.txt
+            gateway-cmd-T1.txt
+            gateway-cmd-T2.txt
+            hop1-update*.log
+            hop2-update*.log
+            trial-T1.json
+            trial-T2.json
+            harness-chain-dist.log
+            harness-chain-src.log
+            status-T2.log
+          retention-days: 14
+          if-no-files-found: ignore
