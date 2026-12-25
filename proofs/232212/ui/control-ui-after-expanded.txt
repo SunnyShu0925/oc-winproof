@@ -1,0 +1,122 @@
+Skip to main content
+Automations
+Customize
+Usage
+1 notification
+1
+O
+Owner
+Customize
+Plugins
+Skills
+Skill workshop
+Templates
+INSTALLED
+@openclaw/comfy-provider
+A2A
+Abliteration
+ACPX Runtime
+Amazon Bedrock
+Amazon Bedrock Mantle
+Anthropic Vertex
+Baseten
+Celeris
+ClickClack
+Cohere
+Diff Viewer Language Pack
+Diffs
+Discord
+FaceTime
+Fastino GLiDE
+Featherless AI
+Feishu/Lark
+Fireworks OpenClaw provider
+Fish Audio
+GitHub Copilot agent runtime
+GMI Cloud
+iMessage
+Inworld
+IRC
+Levanto Sage
+LongCat
+Matrix
+Mattermost
+Meta provider
+Microsoft Teams meetings
+Moonshot OpenClaw provider
+Muse Code agent runtime
+MXC Sandbox Execution
+Nace
+omp pass
+ONNX
+OpenClaw Arcee AI Provider
+OpenClaw BytePlus Provider
+OpenClaw Cerebras Provider
+OpenClaw Chutes Provider
+OpenClaw Cloudflare AI Gateway Provider
+OpenClaw DeepInfra Provider
+OpenClaw DeepSeek Provider
+OpenClaw DuckDuckGo Plugin
+OpenClaw Exa Plugin
+OpenClaw Firecrawl Plugin
+OpenClaw Gradium Plugin
+OpenClaw Groq Provider
+OpenClaw Kilo Gateway Provider
+OpenClaw Kimi Coding Provider
+OpenClaw Liquid AI Provider
+OpenClaw Mistral Provider
+OpenClaw NovitaAI provider
+OpenClaw Parallel Plugin
+OpenClaw Particle Provider
+OpenClaw Perplexity Plugin
+OpenClaw Qianfan Provider
+OpenClaw Qwen Cloud Provider
+OpenClaw Synthetic Provider
+OpenClaw Volcengine Provider
+OpenClaw Voyage Provider
+OpenClaw Vydra Provider
+OpenClaw Xiaomi Provider
+OpenCode Zen OpenClaw provider
+OpenShell Sandbox
+PixVerse
+QA Channel
+qa-lab
+Radius
+SearXNG OpenClaw plugin
+Signal
+Slack
+Slack huddles
+SMS
+StepFun
+SubQ
+Tavily OpenClaw plugin
+Team Reports
+Tencent Cloud OpenClaw provider
+tokenjuice
+TypeSafe AI
+Venice OpenClaw provider
+Vercel AI Gateway OpenClaw provider
+WhatsApp
+Z.AI OpenClaw provider
+Zoom meetings
+fix/plugins-install-clawhub-notfound-search-hint
+Plugins
+Add capabilities with plugins. Learn more
+All
+Featured
+Trending
+Fixture Missing Plugin
+
+Catalog entry whose package lookup returns 404.
+
+View status
+Plugin not installed
+0s
+!
+Couldn’t find the package. Check its name and try again.
+Failure details
+
+Package not found on ClawHub: fixture-missing. Run `openclaw plugins search --help` to see how to search for the right plugin reference.
+
+Package not found on ClawHub: fixture-missing. Run `openclaw plugins search --help` to see how to search for the right plugin reference.
+Connected

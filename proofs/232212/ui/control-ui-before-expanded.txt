@@ -1,0 +1,114 @@
+Skip to main content
+Automations
+Customize
+Usage
+1 notification
+1
+O
+Owner
+Customize
+Plugins
+Skills
+Skill workshop
+Templates
+INSTALLED
+1Password
+A2A
+Active Memory
+admin-http-rpc
+Advisor
+Agent Guidance
+alibaba
+Anthropic
+Apple Foundation Models
+Auto Review
+Azure Speech
+beam
+bifrost
+Bonjour Gateway Discovery
+browser
+Canvas
+Claude Migration
+clawrouter
+Cloudflare
+copilot-proxy
+Crabbox Worker Provider
+CUA Computer
+Deep Research
+deepgram
+Device Pairing
+Document Extraction
+elevenlabs
+fal
+File Transfer
+Geolocation
+GitHub
+github-copilot
+google
+Hermes Migration
+Hugging Face
+IMAP email trigger
+kie
+Knowledge
+Linux Node
+litellm
+llama.cpp Provider
+LLM Task
+llmman
+lmstudio
+Logbook
+MCP Events
+MCP Relay
+Memory Wiki
+microsoft
+microsoft-foundry
+minimax
+nvidia
+OC Path
+ollama
+omlx
+openai
+OpenAI Agents API
+OpenClaw Memory
+opencode-go
+openrouter
+Policy
+QuickJS Code Mode
+Reef
+requesty
+Rerank
+runway
+senseaudio
+session-share
+sglang
+Skill Workshop
+Talk Voice
+Telegram
+together
+tts-local-cli
+Vault
+vllm
+Web Readability Extraction
+Workboard
+X (Twitter)
+xAI (Grok)
+Plugins
+Add capabilities with plugins. Learn more
+All
+Featured
+Trending
+Fixture Missing Plugin
+
+Catalog entry whose package lookup returns 404.
+
+View status
+Plugin not installed
+0s
+!
+Couldn’t find the package. Check its name and try again.
+Failure details
+
+Package not found on ClawHub.
+
+Package not found on ClawHub.
+Connected
