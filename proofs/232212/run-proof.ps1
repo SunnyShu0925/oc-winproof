@@ -45,10 +45,10 @@ Log ("version = " + (& $node $entry --version 2>&1 | Select-Object -First 1))
 function New-ArmState([string]$label) {
   $root = Join-Path $env:TEMP ("proof-232212-" + $label)
   if (Test-Path $root) { Remove-Item -Recurse -Force $root }
-  $home = Join-Path $root "home"
+  $homeDir = Join-Path $root "home"
   $state = Join-Path $root "state"
-  New-Item -ItemType Directory -Force -Path $home, $state | Out-Null
-  return @{ Home = $home; State = $state }
+  New-Item -ItemType Directory -Force -Path $homeDir, $state | Out-Null
+  return @{ Home = $homeDir; State = $state }
 }
 
 function Invoke-Cli {
